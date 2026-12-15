@@ -7,7 +7,7 @@
 set -u
 umask 022
 
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.1.1"
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 CONFIG_FILE="/etc/sysctl.d/99-zz-vps-optimize.conf"
@@ -27,6 +27,8 @@ RTT_MS=""
 BUFFER_OVERRIDE_MIB=""
 DRY_RUN="0"
 NO_LIMITS="0"
+FQ_IFACE=""
+KERNEL_MISMATCH="0"
 LOCK_HELD="0"
 
 GREEN="$(printf '\033[32m')"
@@ -40,7 +42,7 @@ error() { printf "%s[ERROR]%s %s\n" "$RED" "$RESET" "$*" >&2; }
 
 usage() {
     cat <<'USAGE'
-VPS Network Optimizer 2.1
+VPS Network Optimizer 2.1.1
 
 用法：
   sh optimize.sh [选项]
@@ -61,6 +63,8 @@ VPS Network Optimizer 2.1
   --rtt N             实际使用路径的往返延迟，单位 ms
   --buffer-mib N      手动指定最大 socket/TCP 缓冲区，4-256 MiB（仍受安全上限约束）
   --no-limits         不修改文件句柄限制
+  --fq-interface IFACE  显式切换指定网卡的默认 pfifo_fast 为 FQ（仅运行时）
+  --version           显示版本
   --dry-run           仅显示将采用的配置，不写入系统
   --status            显示当前状态
   --verify            核对持久化配置、运行时 sysctl 与 qdisc 状态
@@ -71,7 +75,10 @@ VPS Network Optimizer 2.1
   --bandwidth 和 --rtt 必须同时使用。
   不提供 RTT 时使用 profile 基线，不会假设固定 RTT。
   默认路径不会设置 HTB 整形、initcwnd/initrwnd 或 netdev budget。
-  本脚本不会更换内核，也不会强制修改容器宿主机参数。
+  本脚本不会更换内核或自动重启，也不会强制修改容器宿主机参数。
+  --fq-interface 默认关闭，只接受未自定义的单一 pfifo_fast 根队列；
+  不覆盖 MQ/CAKE/HTB 等队列。切换仅运行时有效，可能短暂丢包，建议保留 VNC。
+  --restore 尝试恢复本次显式切换前的队列类型，不覆盖后续其他自定义队列。
 USAGE
 }
 
@@ -105,6 +112,16 @@ parse_args() {
                 BUFFER_OVERRIDE_MIB="$2"
                 shift 2
                 ;;
+            --fq-interface)
+                [ "$#" -ge 2 ] || { error "--fq-interface 缺少网卡名"; exit 2; }
+                FQ_IFACE="$2"
+                case "$FQ_IFACE" in ""|lo|-*|*[!a-zA-Z0-9_.-]*) error "无效网卡名"; exit 2 ;; esac
+                shift 2
+                ;;
+            --version)
+                printf "%s\n" "$SCRIPT_VERSION"
+                exit 0
+                ;;
             --no-limits)
                 NO_LIMITS="1"
                 shift
@@ -136,6 +153,11 @@ parse_args() {
                 ;;
         esac
     done
+
+    if [ -n "$FQ_IFACE" ] && [ "$ACTION" != "apply" ]; then
+        error "--fq-interface 仅用于 apply 或 dry-run。"
+        exit 2
+    fi
 
     case "$PROFILE" in
         auto|small|balanced|performance) : ;;
@@ -205,6 +227,83 @@ acquire_lock() {
 
 trim() {
     printf "%s" "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+# Compare numeric vectors independent of spaces/tabs emitted by sysctl.
+normalize_sysctl_value() {
+    printf '%s\n' "$1" | awk '{$1=$1; print}'
+}
+
+check_kernel_modules() {
+    KERNEL_MISMATCH="0"
+    running_release="$(uname -r)"
+    [ -d "/lib/modules/$running_release" ] && return 0
+    [ "$IS_CONTAINER" = "0" ] || return 0
+
+    other_releases=""
+    same_flavor="0"
+    for module_dir in /lib/modules/*; do
+        [ -d "$module_dir" ] || continue
+        module_release="${module_dir##*/}"
+        other_releases="${other_releases:+$other_releases }$module_release"
+        if [ "${module_release##*-}" = "${running_release##*-}" ]; then
+            same_flavor="1"
+        fi
+    done
+    if [ -n "$other_releases" ]; then
+        warn "运行内核：$running_release；磁盘模块目录：$other_releases"
+        warn "未找到当前内核的模块目录，可能是内核更新后未重启。"
+        warn "请确认 /boot 内核、initramfs 和引导配置，再安排系统重启；本脚本不会自动重启。"
+        if [ "$OS_FAMILY" = "alpine" ] && [ "$same_flavor" = "1" ]; then
+            KERNEL_MISMATCH="1"
+        fi
+    else
+        warn "未找到当前内核的模块目录；可能为内置模块、精简系统或缺少模块。"
+    fi
+    return 0
+}
+
+alpine_module_configured() {
+    wanted_module="$1"
+    for module_conf in /etc/modules /etc/modules-load.d/*.conf; do
+        [ -f "$module_conf" ] || continue
+        if awk -v mod="$wanted_module" '
+            { sub(/#.*/, ""); if ($1 == mod) found=1 }
+            END { exit !found }
+        ' "$module_conf"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_alpine_module_persistence() {
+    [ "$OS_FAMILY" = "alpine" ] && [ "$INIT_SYSTEM" = "openrc" ] || return 0
+    [ "$IS_CONTAINER" = "0" ] || return 0
+    module_boot="0"
+    if command -v rc-update >/dev/null 2>&1; then
+        for module_runlevel in sysinit boot; do
+            if rc-update show "$module_runlevel" 2>/dev/null | awk '{print $1}' | grep -qx modules; then
+                module_boot="1"
+            fi
+        done
+    fi
+    for check_module in tcp_bbr sch_fq sch_fq_codel; do
+        case "$check_module" in
+            tcp_bbr) [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ] || continue ;;
+            sch_fq) [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq ] || continue ;;
+            sch_fq_codel) [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq_codel ] || continue ;;
+        esac
+        if [ -d "/sys/module/$check_module" ] && ! grep -q "^$check_module " /proc/modules 2>/dev/null; then
+            info "模块 $check_module 可能已内置于内核，无需显式开机加载。"
+        elif alpine_module_configured "$check_module" && [ "$module_boot" = "1" ]; then
+            info "Alpine 开机模块配置：$check_module 已登记，modules 服务已启用。"
+        else
+            warn "Alpine：未确认 $check_module 开机显式加载（可能由内核按需加载）。"
+            warn "如需持久化，可登记到 /etc/modules 并确认 modules 服务在 boot/sysinit；此处只检测，不自动修改。"
+        fi
+    done
+    return 0
 }
 
 detect_os() {
@@ -299,20 +398,32 @@ install_pkg() {
     pkg="$1"
     [ "$DRY_RUN" = "0" ] || return 1
 
+    info "安装依赖 $pkg（$PKG_MANAGER），显示实时进度。"
+    pkg_rc=0
     case "$PKG_MANAGER" in
         apt)
             if [ "$APT_UPDATED" = "0" ]; then
-                DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || true
-                APT_UPDATED="1"
+                info "更新 apt 软件包索引..."
+                if DEBIAN_FRONTEND=noninteractive apt-get update -y; then
+                    APT_UPDATED="1"
+                else
+                    warn "apt 索引更新失败，将尝试使用现有索引。"
+                fi
             fi
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" >/dev/null 2>&1
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" || pkg_rc=$?
             ;;
-        dnf) dnf install -y "$pkg" >/dev/null 2>&1 ;;
-        yum) yum install -y "$pkg" >/dev/null 2>&1 ;;
-        apk) apk add --no-cache "$pkg" >/dev/null 2>&1 ;;
-        pacman) pacman -Sy --noconfirm "$pkg" >/dev/null 2>&1 ;;
-        *) return 1 ;;
+        dnf) dnf install -y "$pkg" || pkg_rc=$? ;;
+        yum) yum install -y "$pkg" || pkg_rc=$? ;;
+        apk) apk add --no-cache "$pkg" || pkg_rc=$? ;;
+        pacman) pacman -Sy --noconfirm "$pkg" || pkg_rc=$? ;;
+        *) pkg_rc=1 ;;
     esac
+    if [ "$pkg_rc" -ne 0 ]; then
+        warn "依赖安装失败：$pkg（退出码 $pkg_rc），请检查上方错误和软件源。"
+        return "$pkg_rc"
+    fi
+    info "依赖安装完成：$pkg"
+    return 0
 }
 
 ensure_tools() {
@@ -332,6 +443,14 @@ ensure_tools() {
     if ! command -v ss >/dev/null 2>&1; then
         case "$OS_FAMILY" in
             rhel) install_pkg iproute || true ;;
+            *) install_pkg iproute2 || true ;;
+        esac
+    fi
+
+    if [ -n "$FQ_IFACE" ] && ! command -v tc >/dev/null 2>&1; then
+        case "$OS_FAMILY" in
+            alpine) install_pkg iproute2-tc || true ;;
+            rhel) install_pkg iproute-tc || true ;;
             *) install_pkg iproute2 || true ;;
         esac
     fi
@@ -559,6 +678,115 @@ snapshot_runtime_sysctls() {
             [ -n "$value" ] && printf "%s|%s\n" "$key" "$value" >> "$RUN_BACKUP/runtime-sysctl"
         fi
     done
+}
+
+# Only one classless default root is eligible. Ignore volatile refcnt.
+single_qdisc_signature() {
+    qdisc_dump="$(tc qdisc show dev "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$qdisc_dump" | awk '
+        NF {
+            count++
+            if ($1 != "qdisc" || $4 != "root") invalid=1
+            for (i=1; i<=NF; i++) {
+                if ($i == "refcnt") {i++; continue}
+                printf "%s%s", sep, $i
+                sep=" "
+            }
+        }
+        END { if (count != 1 || invalid) exit 1; print "" }
+    '
+}
+
+plain_pfifo_signature() {
+    [ "$1" = "qdisc pfifo_fast 0: root bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1" ]
+}
+
+preflight_fq_interface() {
+    [ -n "$FQ_IFACE" ] || return 0
+    if [ "$IS_CONTAINER" != "0" ] || [ ! -d "/sys/class/net/$FQ_IFACE" ]; then
+        error "指定网卡不存在，或处于容器中：$FQ_IFACE"
+        return 1
+    fi
+    if ! command -v tc >/dev/null 2>&1; then
+        error "tc 不可用，无法安全检查网卡。"
+        return 1
+    fi
+    FQ_BEFORE="$(single_qdisc_signature "$FQ_IFACE")" || {
+        error "$FQ_IFACE 队列不可识别或包含多个队列，拒绝覆盖。"
+        return 1
+    }
+    case "$FQ_BEFORE" in
+        "qdisc fq "*)
+            info "$FQ_IFACE 已使用 FQ，保留原有队列及参数。"
+            return 0
+            ;;
+    esac
+    if ! plain_pfifo_signature "$FQ_BEFORE"; then
+        error "$FQ_IFACE 非未自定义的默认 pfifo_fast 队列，拒绝覆盖：$FQ_BEFORE"
+        return 1
+    fi
+    info "$FQ_IFACE 当前为默认 pfifo_fast，可选运行时切换为 FQ。"
+    return 0
+}
+
+apply_interface_fq() {
+    [ -n "$FQ_IFACE" ] || return 0
+    case "$FQ_BEFORE" in "qdisc fq "*) return 0 ;; esac
+    if [ "$QDISC" != "fq" ]; then
+        error "FQ 默认算法未成功启用，不修改实际网卡队列。"
+        return 1
+    fi
+    fq_current="$(single_qdisc_signature "$FQ_IFACE")" || return 1
+    if [ "$fq_current" != "$FQ_BEFORE" ]; then
+        error "网卡队列在预检后发生变化，拒绝覆盖。"
+        return 1
+    fi
+    printf '%s|%s\n' "$FQ_IFACE" "$FQ_BEFORE" > "$RUN_BACKUP/interface-fq-before" || return 1
+    warn "即将切换 $FQ_IFACE 的实时队列，可能短暂丢包；不会创建开机切换任务。"
+    if ! tc qdisc replace dev "$FQ_IFACE" root handle 1f01: fq; then
+        error "实际网卡 FQ 切换失败，请检查 tc 输出。"
+        return 1
+    fi
+    fq_after="$(single_qdisc_signature "$FQ_IFACE")" || return 1
+    case "$fq_after" in
+        "qdisc fq 1f01: root"|"qdisc fq 1f01: root "*) ;;
+        *) error "未能确认实际 FQ 队列，保留快照供人工检查。"; return 1 ;;
+    esac
+    printf '%s\n' "$fq_after" > "$RUN_BACKUP/interface-fq-after" || return 1
+    info "已切换 $FQ_IFACE 实际 root qdisc 为 FQ（仅运行时，支持受限回滚）。"
+    return 0
+}
+
+restore_interface_fq() {
+    [ -f "$latest/interface-fq-before" ] || return 0
+    IFS='|' read -r restore_iface restore_before < "$latest/interface-fq-before" || return 1
+    case "$restore_iface" in ""|lo|-*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    plain_pfifo_signature "$restore_before" || return 1
+    restore_current="$(single_qdisc_signature "$restore_iface")" || return 1
+    if [ "$restore_current" = "$restore_before" ]; then
+        info "$restore_iface 已恢复原默认队列。"
+        return 0
+    fi
+    restore_after="$(cat "$latest/interface-fq-after" 2>/dev/null || true)"
+    case "$restore_after" in
+        "qdisc fq 1f01: root"|"qdisc fq 1f01: root "*) ;;
+        *) warn "缺少完整 FQ 切换记录，不自动修改 $restore_iface。"; return 1 ;;
+    esac
+    if [ "$restore_current" != "$restore_after" ]; then
+        warn "$restore_iface 队列已被外部改变，不自动覆盖。"
+        return 1
+    fi
+    if ! tc qdisc replace dev "$restore_iface" root pfifo_fast; then
+        warn "$restore_iface 原队列类型恢复失败。"
+        return 1
+    fi
+    restore_result="$(single_qdisc_signature "$restore_iface")" || return 1
+    case "$restore_result" in
+        "qdisc pfifo_fast "*" root bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1")
+            info "$restore_iface 已恢复 pfifo_fast 默认队列类型（handle 可能不同）。"
+            return 0 ;;
+    esac
+    return 1
 }
 
 qdisc_root_line() {
@@ -837,6 +1065,7 @@ show_plan() {
     echo "配置档位         : $EFFECTIVE_PROFILE"
     echo "BBR 可用         : $BBR_AVAILABLE"
     echo "队列算法         : ${QDISC:-保持系统当前值}"
+    echo "实际网卡 FQ      : ${FQ_IFACE:-不主动修改}（仅运行时）"
     echo "缓冲区上限       : ${BUFFER_MIB} MiB"
     echo "缓冲区来源       : $BUFFER_SOURCE"
     if [ -n "$REQUIRED_BUFFER_MIB" ]; then
@@ -862,6 +1091,8 @@ show_status() {
     echo "内核：$(uname -r)"
     echo "内存：${MEM_MB} MiB；CPU：${CPU_COUNT}"
     echo "容器：$CONTAINER_TYPE"
+    check_kernel_modules
+    check_alpine_module_persistence
     echo
 
     for key in \
@@ -926,7 +1157,11 @@ find_latest_backup() {
 
 verify_current() {
     detect_os
+    detect_init
+    detect_container
     detect_resources
+    check_kernel_modules
+    check_alpine_module_persistence
     VERIFY_FAILURES=0
     VERIFY_WARNINGS=0
 
@@ -947,7 +1182,8 @@ verify_current() {
                 expected="$(trim "$(printf "%s" "$line" | sed 's/^[^=]*=//')")"
                 [ -n "$key" ] || continue
                 actual="$(sysctl -n "$key" 2>/dev/null || true)"
-                actual="$(trim "$actual")"
+                actual="$(normalize_sysctl_value "$actual")"
+                expected="$(normalize_sysctl_value "$expected")"
                 if [ "$actual" = "$expected" ]; then
                     printf "  [OK]   %s = %s\n" "$key" "$actual"
                 else
@@ -1062,6 +1298,11 @@ restore_latest() {
         done < "$latest/persistence-state"
     fi
 
+    if ! restore_interface_fq; then
+        warn "实际网卡队列未能安全回滚，请检查快照和 tc qdisc。"
+        RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
+    fi
+
     if [ "$RESTORE_FAILURES" -eq 0 ]; then
         date -u +%Y-%m-%dT%H:%M:%SZ > "$latest/restored-at"
     else
@@ -1070,10 +1311,11 @@ restore_latest() {
     fi
 
     info "恢复完成。已逐项写回运行时参数，包括调优前的默认 qdisc。"
-    info "qdisc guard：不盲目重建活动 root qdisc，避免破坏 CAKE/HTB/MQ 等自定义队列。"
+    info "qdisc guard：只回滚本脚本明确记录的可选 FQ 切换，不重建其他自定义队列。"
 }
 
 main_apply() {
+    info "VPS Network Optimizer $SCRIPT_VERSION：开始检查系统环境。"
     if [ "$DRY_RUN" = "0" ] && [ "$(id -u)" != "0" ]; then
         error "请使用 root 用户运行，例如：sudo sh optimize.sh"
         exit 1
@@ -1088,8 +1330,15 @@ main_apply() {
     detect_container
     detect_pkg_manager
     detect_resources
+    info "系统：$OS_NAME；内核：$(uname -r)；初始化：$INIT_SYSTEM；内存：$MEM_MB MiB。"
+    check_kernel_modules
+    if [ "$KERNEL_MISMATCH" = "1" ] && [ "$DRY_RUN" = "0" ]; then
+        error "Alpine 当前内核与已安装同类型模块版本不匹配，停止正式优化以保留原配置。重启并确认版本后重试。"
+        return 1
+    fi
 
     if [ "$DRY_RUN" = "0" ]; then
+        info "检查依赖工具..."
         ensure_tools
     elif ! command -v sysctl >/dev/null 2>&1; then
         warn "dry-run：当前没有 sysctl，仅展示估算配置。"
@@ -1099,6 +1348,9 @@ main_apply() {
         warn "内核低于 4.9，BBR 很可能不可用。"
     fi
 
+    if [ -n "$FQ_IFACE" ]; then
+        preflight_fq_interface || return 1
+    fi
     detect_bbr
     select_profile
     calculate_buffer
@@ -1129,6 +1381,9 @@ main_apply() {
     write_limits
     restart_persistence_service
     guard_active_qdiscs "$RUN_BACKUP/runtime-qdisc"
+    interface_rc=0
+    apply_interface_fq || interface_rc=$?
+    check_alpine_module_persistence
 
     echo
     if [ "$BBR_AVAILABLE" = "1" ]; then
@@ -1139,7 +1394,7 @@ main_apply() {
             warn "检测到 BBR，但当前未成功切换；请检查容器/内核权限。"
         fi
     else
-        warn "当前内核没有 BBR，已保留原拥塞控制算法，其余优化仍已应用。"
+        warn "当前运行内核未检测到可用 BBR，已保留原拥塞控制算法，其余优化仍已应用。"
     fi
 
     if [ "${FAILED_KEYS:-0}" -gt 0 ]; then
@@ -1150,6 +1405,10 @@ main_apply() {
     echo "检查命令：sh $0 --status"
     echo "验证命令：sh $0 --verify"
     echo "回滚命令：sh $0 --restore"
+    if [ "$interface_rc" -ne 0 ]; then
+        error "常规优化已执行，但请求的实际网卡 FQ 切换未成功完成。"
+        return 1
+    fi
 }
 
 main() {
