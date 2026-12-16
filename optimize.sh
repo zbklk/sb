@@ -1,232 +1,127 @@
 #!/bin/sh
-# VPS Network Optimizer
-# Conservative, adaptive Linux network tuning for common VPS workloads.
-# Supports Debian/Ubuntu, RHEL-compatible, Fedora, Alpine and Arch Linux.
-# POSIX sh compatible: dash / ash / bash.
-
+# VPS Network Optimizer. One POSIX shell script for Linux VMs.
+# Root is required only for apply and restore. No downloads or service restarts.
 set -u
-umask 022
-
-SCRIPT_VERSION="2.1.1"
-PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
-
+umask 077
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+LC_ALL=C
+export LC_ALL
+SCRIPT_VERSION="2.2.0"
 CONFIG_FILE="/etc/sysctl.d/99-zz-vps-optimize.conf"
-LEGACY_CONFIG="/etc/sysctl.d/99-bbr-optimize.conf"
-LIMITS_FILE="/etc/security/limits.d/99-vps-optimize.conf"
-SYSTEMD_SYSTEM_LIMITS="/etc/systemd/system.conf.d/99-vps-optimize.conf"
-SYSTEMD_USER_LIMITS="/etc/systemd/user.conf.d/99-vps-optimize.conf"
-PROFILE_FILE="/etc/profile.d/99-vps-optimize.sh"
+MAIN_FILE="/etc/sysctl.conf"
 STATE_DIR="/var/lib/vps-optimize"
 BACKUP_DIR="$STATE_DIR/backups"
 LOCK_DIR="$STATE_DIR/lock"
-
-ACTION="apply"
-PROFILE="auto"
+BEGIN_TAG="# BEGIN VPS_NETWORK_OPTIMIZE"
+END_TAG="# END VPS_NETWORK_OPTIMIZE"
+ACTION=apply
+PROFILE=auto
 BANDWIDTH_MBPS=""
 RTT_MS=""
 BUFFER_OVERRIDE_MIB=""
-DRY_RUN="0"
-NO_LIMITS="0"
+DRY_RUN=0
+NO_LIMITS=0
 FQ_IFACE=""
-KERNEL_MISMATCH="0"
-LOCK_HELD="0"
-
-GREEN="$(printf '\033[32m')"
-YELLOW="$(printf '\033[33m')"
-RED="$(printf '\033[31m')"
-RESET="$(printf '\033[0m')"
-
-info() { printf "%s[INFO]%s %s\n" "$GREEN" "$RESET" "$*"; }
-warn() { printf "%s[WARN]%s %s\n" "$YELLOW" "$RESET" "$*"; }
-error() { printf "%s[ERROR]%s %s\n" "$RED" "$RESET" "$*" >&2; }
-
+RESTORE_ID=""
+LOCK_HELD=0
+TX=""
+STAGE=""
+ATOMIC_TMP=""
+KERNEL_MISMATCH=0
+info() { printf '[INFO] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+error() { printf '[ERROR] %s\n' "$*" >&2; }
+bad_arg() { error "$*"; exit 2; }
 usage() {
-    cat <<'USAGE'
-VPS Network Optimizer 2.1.1
+    cat <<'HELP'
+VPS Network Optimizer 2.2.0
+用法  sh optimize.sh [选项]
+  无参数                 自动选择档位，备份并调优。已识别容器仅诊断。
+  --dry-run              只读预览，不装软件、不加载模块、不修改系统
+  --profile NAME         auto / tiny / small / standard / balanced / balanced-plus / performance
+  --bandwidth N --rtt N  单流有效 Mbps 与 RTT 毫秒，按 2 倍带宽时延积估算
+  --buffer-mib N         4 至 256 MiB 目标，仍受档位和内存上限约束，保留更高现值
+  --no-limits            跳过 fs.file-max，所有档位均不改 PAM、登录和 systemd 限制
+  --fq-interface IFACE   仅显式切换默认单一 pfifo_fast，可能短暂掉包，建议保留 VNC
+  --status               查看资源、内核参数和网卡实际队列
+  --diagnose             只读检查网络计数、内存、Swap、句柄、模块和启动配置
+  --verify               校验有效配置、运行值及受管文件
+  --list-backups         列出快照，默认保留最近五个完整新版快照
+  --restore [ID]         回滚最近一次改动，或从最新回滚至指定快照之前
+  --version              显示版本
+  -h, --help             显示帮助
 
-用法：
-  sh optimize.sh [选项]
-
-常用方式：
-  sh optimize.sh
-      自动识别内存和 CPU，使用适合大多数 VPS 的平衡配置。
-
-  sh optimize.sh --bandwidth 1000 --rtt 180
-      根据 iperf3 单流带宽（Mbps）和实际 RTT（ms）计算 TCP 缓冲区。
-
-  sh optimize.sh --profile small
-      强制使用小内存配置。
-
-选项：
-  --profile auto|small|balanced|performance
-  --bandwidth N       iperf3 单流有效带宽，单位 Mbps
-  --rtt N             实际使用路径的往返延迟，单位 ms
-  --buffer-mib N      手动指定最大 socket/TCP 缓冲区，4-256 MiB（仍受安全上限约束）
-  --no-limits         不修改文件句柄限制
-  --fq-interface IFACE  显式切换指定网卡的默认 pfifo_fast 为 FQ（仅运行时）
-  --version           显示版本
-  --dry-run           仅显示将采用的配置，不写入系统
-  --status            显示当前状态
-  --verify            核对持久化配置、运行时 sysctl 与 qdisc 状态
-  --restore           恢复最近一次运行前的配置
-  -h, --help          显示帮助
-
-说明：
-  --bandwidth 和 --rtt 必须同时使用。
-  不提供 RTT 时使用 profile 基线，不会假设固定 RTT。
-  默认路径不会设置 HTB 整形、initcwnd/initrwnd 或 netdev budget。
-  本脚本不会更换内核或自动重启，也不会强制修改容器宿主机参数。
-  --fq-interface 默认关闭，只接受未自定义的单一 pfifo_fast 根队列；
-  不覆盖 MQ/CAKE/HTB 等队列。切换仅运行时有效，可能短暂丢包，建议保留 VNC。
-  --restore 尝试恢复本次显式切换前的队列类型，不覆盖后续其他自定义队列。
-USAGE
+示例  sh optimize.sh --dry-run --bandwidth 400 --rtt 90
+调优不会重启服务、更换内核、强制改写端口范围、Keepalive 或 Fast Open。
+操作选项互斥。返回码 0 成功，1 失败或配置冲突，2 参数错误，3 已跳过写操作。
+HELP
 }
 
 is_uint() {
-    case "${1:-}" in
-        ""|*[!0-9]*) return 1 ;;
-        *) return 0 ;;
-    esac
+    case "${1:-}" in ""|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+# Canonical decimal prevents shells interpreting 08 or 010 as octal.
+decimal() {
+    is_uint "$1" || return 1
+    dec=$1
+    while [ "${dec#0}" != "$dec" ]; do dec=${dec#0}; done
+    [ -n "$dec" ] && [ "${#dec}" -le 8 ] && [ "$dec" -le "$2" ] || return 1
+    printf '%s\n' "$dec"
+}
+
+select_action() {
+    [ "$ACTION" = apply ] || bad_arg "操作选项不能混用或重复。"
+    ACTION=$1
 }
 
 parse_args() {
+    tuning=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --profile)
-                [ "$#" -ge 2 ] || { error "--profile 缺少参数"; exit 2; }
-                PROFILE="$2"
-                shift 2
-                ;;
-            --bandwidth)
-                [ "$#" -ge 2 ] || { error "--bandwidth 缺少参数"; exit 2; }
-                BANDWIDTH_MBPS="$2"
-                shift 2
-                ;;
-            --rtt)
-                [ "$#" -ge 2 ] || { error "--rtt 缺少参数"; exit 2; }
-                RTT_MS="$2"
-                shift 2
-                ;;
-            --buffer-mib)
-                [ "$#" -ge 2 ] || { error "--buffer-mib 缺少参数"; exit 2; }
-                BUFFER_OVERRIDE_MIB="$2"
-                shift 2
-                ;;
-            --fq-interface)
-                [ "$#" -ge 2 ] || { error "--fq-interface 缺少网卡名"; exit 2; }
-                FQ_IFACE="$2"
-                case "$FQ_IFACE" in ""|lo|-*|*[!a-zA-Z0-9_.-]*) error "无效网卡名"; exit 2 ;; esac
-                shift 2
-                ;;
-            --version)
-                printf "%s\n" "$SCRIPT_VERSION"
-                exit 0
-                ;;
-            --no-limits)
-                NO_LIMITS="1"
-                shift
-                ;;
-            --dry-run)
-                DRY_RUN="1"
-                shift
-                ;;
-            --status)
-                ACTION="status"
-                shift
-                ;;
-            --verify)
-                ACTION="verify"
-                shift
-                ;;
+            --profile|--bandwidth|--rtt|--buffer-mib|--fq-interface)
+                [ "$#" -ge 2 ] || bad_arg "$1 缺少参数。"
+                tuning=1
+                case "$1" in
+                    --profile)
+                        PROFILE=$2
+                        case "$PROFILE" in
+                            auto|tiny|small|standard|balanced|balanced-plus|performance) : ;;
+                            balanced+) PROFILE=balanced-plus ;;
+                            *) bad_arg "无效档位 $PROFILE" ;;
+                        esac ;;
+                    --bandwidth) BANDWIDTH_MBPS=$(decimal "$2" 10000000) || bad_arg "带宽须为 1 至 10000000 Mbps。" ;;
+                    --rtt) RTT_MS=$(decimal "$2" 60000) || bad_arg "RTT 须为 1 至 60000 ms。" ;;
+                    --buffer-mib)
+                        BUFFER_OVERRIDE_MIB=$(decimal "$2" 256) || bad_arg "缓冲区须为 4 至 256 MiB。"
+                        [ "$BUFFER_OVERRIDE_MIB" -ge 4 ] || bad_arg "缓冲区不能小于 4 MiB。" ;;
+                    --fq-interface)
+                        FQ_IFACE=$2
+                        case "$FQ_IFACE" in ""|lo|.*|-*|*[!a-zA-Z0-9_.-]*) bad_arg "无效网卡名。" ;; esac
+                        [ "${#FQ_IFACE}" -le 15 ] || bad_arg "网卡名过长。" ;;
+                esac
+                shift ;;
+            --no-limits) NO_LIMITS=1; tuning=1 ;;
+            --dry-run) DRY_RUN=1; tuning=1 ;;
+            --status|--diagnose|--verify|--list-backups) select_action "${1#--}" ;;
             --restore)
-                ACTION="restore"
-                shift
-                ;;
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            *)
-                error "未知参数：$1"
-                usage
-                exit 2
-                ;;
+                select_action restore
+                case "${2:-}" in
+                    ""|-*) : ;;
+                    *) RESTORE_ID=$2; shift
+                       valid_id "$RESTORE_ID" || bad_arg "请从 --list-backups 选择新版快照 ID。" ;;
+                esac ;;
+            --version) select_action version ;;
+            -h|--help) select_action help ;;
+            *) bad_arg "未知参数 $1" ;;
         esac
+        shift
     done
-
-    if [ -n "$FQ_IFACE" ] && [ "$ACTION" != "apply" ]; then
-        error "--fq-interface 仅用于 apply 或 dry-run。"
-        exit 2
+    [ "$ACTION" = apply ] || [ "$tuning" = 0 ] || bad_arg "查询或恢复不能搭配调优参数或 --dry-run。"
+    if [ -n "$BANDWIDTH_MBPS$RTT_MS" ]; then
+        [ -n "$BANDWIDTH_MBPS" ] && [ -n "$RTT_MS" ] || bad_arg "--bandwidth 和 --rtt 必须同时使用。"
     fi
-
-    case "$PROFILE" in
-        auto|small|balanced|performance) : ;;
-        *) error "无效 profile：$PROFILE"; exit 2 ;;
-    esac
-
-    if [ -n "$BANDWIDTH_MBPS" ] || [ -n "$RTT_MS" ]; then
-        if [ -z "$BANDWIDTH_MBPS" ] || [ -z "$RTT_MS" ]; then
-            error "--bandwidth 和 --rtt 必须同时使用。"
-            exit 2
-        fi
-        is_uint "$BANDWIDTH_MBPS" || { error "带宽必须是正整数 Mbps。"; exit 2; }
-        is_uint "$RTT_MS" || { error "RTT 必须是正整数 ms。"; exit 2; }
-        [ "$BANDWIDTH_MBPS" -gt 0 ] || { error "带宽必须大于 0。"; exit 2; }
-        [ "$RTT_MS" -gt 0 ] || { error "RTT 必须大于 0。"; exit 2; }
-    fi
-
-    if [ -n "$BUFFER_OVERRIDE_MIB" ]; then
-        is_uint "$BUFFER_OVERRIDE_MIB" || { error "--buffer-mib 必须是整数。"; exit 2; }
-        if [ "$BUFFER_OVERRIDE_MIB" -lt 4 ] || [ "$BUFFER_OVERRIDE_MIB" -gt 256 ]; then
-            error "--buffer-mib 范围为 4-256 MiB。"
-            exit 2
-        fi
-    fi
-}
-
-release_lock() {
-    [ "$LOCK_HELD" = "1" ] || return 0
-    rm -f "$LOCK_DIR/pid"
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-    LOCK_HELD="0"
-}
-
-handle_signal() {
-    release_lock
-    trap - EXIT HUP INT TERM
-    exit 130
-}
-
-acquire_lock() {
-    mkdir -p "$STATE_DIR"
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf "%s\n" "$$" > "$LOCK_DIR/pid"
-        LOCK_HELD="1"
-        trap 'release_lock' EXIT
-        trap 'handle_signal' HUP INT TERM
-        return 0
-    fi
-
-    holder="$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)"
-    if is_uint "$holder" && kill -0 "$holder" 2>/dev/null; then
-        error "另一个优化任务正在运行（PID $holder）。"
-        exit 1
-    fi
-
-    # Only remove the two exact lock artifacts after proving that no live holder exists.
-    rm -f "$LOCK_DIR/pid"
-    if ! rmdir "$LOCK_DIR" 2>/dev/null || ! mkdir "$LOCK_DIR" 2>/dev/null; then
-        error "无法获取任务锁：$LOCK_DIR"
-        exit 1
-    fi
-    printf "%s\n" "$$" > "$LOCK_DIR/pid"
-    LOCK_HELD="1"
-    trap 'release_lock' EXIT
-    trap 'handle_signal' HUP INT TERM
-}
-
-trim() {
-    printf "%s" "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
 # Compare numeric vectors independent of spaces/tabs emitted by sysctl.
@@ -312,7 +207,7 @@ detect_os() {
     OS_LIKE=""
     OS_FAMILY="unknown"
 
-    if [ -f /etc/os-release ]; then
+    if [ -r /etc/os-release ]; then
         # shellcheck disable=SC1091
         . /etc/os-release
         OS_ID="${ID:-unknown}"
@@ -351,231 +246,149 @@ detect_container() {
         fi
     fi
 
-    if grep -qaE 'docker|lxc|kubepods|containerd|podman|openvz' /proc/1/cgroup 2>/dev/null; then
+    if [ -f /run/.containerenv ] || [ -s /run/systemd/container ] ||
+       { [ -d /proc/vz ] && [ ! -d /proc/bc ]; } || [ -n "${container:-}" ] ||
+       grep -qaE 'docker|lxc|kubepods|containerd|podman|openvz|libpod' /proc/1/cgroup /proc/self/cgroup 2>/dev/null; then
         IS_CONTAINER="1"
         CONTAINER_TYPE="container"
     elif [ -f /.dockerenv ]; then
         IS_CONTAINER="1"
         CONTAINER_TYPE="docker"
+    elif [ -r /proc/1/environ ] && tr '\000' '\n' < /proc/1/environ 2>/dev/null | grep -q '^container=.'; then
+        IS_CONTAINER=1
+        CONTAINER_TYPE=container
     fi
 }
 
-detect_pkg_manager() {
-    PKG_MANAGER="none"
-    if command -v apt-get >/dev/null 2>&1; then
-        PKG_MANAGER="apt"
-    elif command -v dnf >/dev/null 2>&1; then
-        PKG_MANAGER="dnf"
-    elif command -v yum >/dev/null 2>&1; then
-        PKG_MANAGER="yum"
-    elif command -v apk >/dev/null 2>&1; then
-        PKG_MANAGER="apk"
-    elif command -v pacman >/dev/null 2>&1; then
-        PKG_MANAGER="pacman"
-    fi
+# Resolve the calling process's v1/v2 paths against mount roots, including
+# namespace-relative paths. Never walk above the visible cgroup mount.
+resource_limits() {
+    awk -v ram="$HOST_MB" -v cpu="$HOST_CPUS" -v base="/sys/fs/cgroup" '
+      function readval(p, line,ret) {
+        ret=(getline line < p)
+        close(p)
+        return ret>0 ? line : ""
+      }
+      function cpus(list,  i,n,c,a,b) {
+        if (list !~ /^[0-9,-]+$/) return
+        n=split(list,a,",")
+        for(i=1;i<=n;i++){
+          split(a[i],b,"-")
+          c+=(b[2]!="" ? b[2]-b[1]+1 : 1)
+        }
+        if(c>0 && c<cpu) cpu=c
+      }
+      function scan(mnt,root,path,kind,  dir,s,q,t,m,parts) {
+        if (mnt !~ /^\//) return
+        if (path ~ /(^|\/)\.\.(\/|$)/) path="/"
+        if (root!="/" && (path==root || index(path,root "/")==1))
+          path=substr(path,length(root)+1)
+        dir=mnt (path=="/" ? "" : path)
+        do {
+          if (kind=="v2" || kind=="memory") {
+            s=readval(dir (kind=="v2" ? "/memory.max" : "/memory.limit_in_bytes"))
+            if(s~/^[0-9]+$/ && s+0<9e18) {
+              m=int(s/1048576)
+              if(m<1) m=1
+              if(ram==0 || m<ram) ram=m
+            }
+          }
+          if (kind=="v2" || kind=="cpu") {
+            if(kind=="v2"){
+              split(readval(dir "/cpu.max"),parts," ")
+              q=parts[1]; t=parts[2]
+            } else {
+              q=readval(dir "/cpu.cfs_quota_us")
+              t=readval(dir "/cpu.cfs_period_us")
+            }
+            if(q~/^[0-9]+$/ && t+0>0){
+              m=int(q/t)
+              if(m<1) m=1
+              if(m<cpu) cpu=m
+            }
+          }
+          if(kind=="v2" || kind=="cpuset")
+            cpus(readval(dir (kind=="v2" ? "/cpuset.cpus.effective" : "/cpuset.cpus")))
+          if(dir==mnt) break
+          sub(/\/[^\/]+$/, "", dir)
+        } while (length(dir)>=length(mnt) && dir!="")
+      }
+      BEGIN {
+        while ((getline line < "/proc/self/status")>0)
+          if(line~/^Cpus_allowed_list:/){sub(/^[^:]+:[ \t]*/,"",line); cpus(line)}
+        while ((getline line < "/proc/self/cgroup")>0) {
+          split(line,f,":")
+          p=substr(line,length(f[1])+length(f[2])+3)
+          if(f[2]=="") paths["v2"]=p
+          else {n=split(f[2],m,","); for(i=1;i<=n;i++) paths[m[i]]=p}
+        }
+        while ((getline line < "/proc/self/mountinfo")>0) {
+          if(line !~ / - cgroup2? /) continue
+          n=split(line,f," ")
+          if(line~/ - cgroup2 /) scan(f[5],f[4],paths["v2"],"v2")
+          else for(k in paths) if(k~/^(memory|cpu|cpuset)$/ && index("," f[n] ",","," k ","))
+            scan(f[5],f[4],paths[k],k)
+        }
+        scan(base,"/",paths["v2"],"v2")
+        if ("memory" in paths) scan(base "/memory","/",paths["memory"],"memory")
+        if ("cpu" in paths) scan(base "/cpu","/",paths["cpu"],"cpu")
+        if ("cpuset" in paths) scan(base "/cpuset","/",paths["cpuset"],"cpuset")
+        printf "%d %d\n", ram,cpu
+      }' 2>/dev/null
 }
 
 detect_resources() {
-    MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
-    is_uint "$MEM_KB" || MEM_KB=0
-    MEM_MB=$((MEM_KB / 1024))
-
-    if command -v getconf >/dev/null 2>&1; then
-        CPU_COUNT="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
-    else
-        CPU_COUNT=""
-    fi
-    if ! is_uint "$CPU_COUNT" || [ "$CPU_COUNT" -lt 1 ]; then
-        CPU_COUNT="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
-    fi
-    if ! is_uint "$CPU_COUNT" || [ "$CPU_COUNT" -lt 1 ]; then
+    HOST_MB=$(awk '/^MemTotal:/ {print int($2/1024); exit}' /proc/meminfo 2>/dev/null || :)
+    is_uint "$HOST_MB" || HOST_MB=0
+    HOST_CPUS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || :)
+    if ! is_uint "$HOST_CPUS" || [ "$HOST_CPUS" -lt 1 ]; then HOST_CPUS=1; fi
+    res=$(resource_limits) || res=""
+    MEM_MB=${res% *}
+    CPU_COUNT=${res#* }
+    if ! is_uint "$MEM_MB" || ! is_uint "$CPU_COUNT"; then
+        warn "无法可靠读取资源限额，按最小档估算。"
+        MEM_MB=0
         CPU_COUNT=1
     fi
-}
-
-APT_UPDATED="0"
-install_pkg() {
-    pkg="$1"
-    [ "$DRY_RUN" = "0" ] || return 1
-
-    info "安装依赖 $pkg（$PKG_MANAGER），显示实时进度。"
-    pkg_rc=0
-    case "$PKG_MANAGER" in
-        apt)
-            if [ "$APT_UPDATED" = "0" ]; then
-                info "更新 apt 软件包索引..."
-                if DEBIAN_FRONTEND=noninteractive apt-get update -y; then
-                    APT_UPDATED="1"
-                else
-                    warn "apt 索引更新失败，将尝试使用现有索引。"
-                fi
-            fi
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" || pkg_rc=$?
-            ;;
-        dnf) dnf install -y "$pkg" || pkg_rc=$? ;;
-        yum) yum install -y "$pkg" || pkg_rc=$? ;;
-        apk) apk add --no-cache "$pkg" || pkg_rc=$? ;;
-        pacman) pacman -Sy --noconfirm "$pkg" || pkg_rc=$? ;;
-        *) pkg_rc=1 ;;
-    esac
-    if [ "$pkg_rc" -ne 0 ]; then
-        warn "依赖安装失败：$pkg（退出码 $pkg_rc），请检查上方错误和软件源。"
-        return "$pkg_rc"
+    VIRT=$CONTAINER_TYPE
+    if [ "$IS_CONTAINER" = 0 ]; then
+        VIRT=$(systemd-detect-virt --vm 2>/dev/null || :)
+        if [ -z "$VIRT" ] || [ "$VIRT" = none ]; then
+            VIRT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || :)
+            VIRT=${VIRT:-未知或物理机}
+        fi
     fi
-    info "依赖安装完成：$pkg"
-    return 0
-}
-
-ensure_tools() {
-    if ! command -v sysctl >/dev/null 2>&1; then
-        warn "未找到 sysctl，尝试安装。"
-        case "$OS_FAMILY" in
-            debian|alpine) install_pkg procps || true ;;
-            rhel|arch) install_pkg procps-ng || true ;;
-            *) install_pkg procps || true ;;
-        esac
-    fi
-
-    if ! command -v modprobe >/dev/null 2>&1; then
-        install_pkg kmod || true
-    fi
-
-    if ! command -v ss >/dev/null 2>&1; then
-        case "$OS_FAMILY" in
-            rhel) install_pkg iproute || true ;;
-            *) install_pkg iproute2 || true ;;
-        esac
-    fi
-
-    if [ -n "$FQ_IFACE" ] && ! command -v tc >/dev/null 2>&1; then
-        case "$OS_FAMILY" in
-            alpine) install_pkg iproute2-tc || true ;;
-            rhel) install_pkg iproute-tc || true ;;
-            *) install_pkg iproute2 || true ;;
-        esac
-    fi
-
-    if ! command -v sysctl >/dev/null 2>&1; then
-        error "sysctl 不可用，无法继续。"
-        exit 1
-    fi
-}
-
-kernel_version_ok() {
-    major="$(uname -r | cut -d. -f1 | sed 's/[^0-9].*$//')"
-    minor="$(uname -r | cut -d. -f2 | sed 's/[^0-9].*$//')"
-    is_uint "$major" || major=0
-    is_uint "$minor" || minor=0
-    [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 9 ]; }
-}
-
-detect_bbr() {
-    BBR_AVAILABLE="0"
-    if [ "$DRY_RUN" = "0" ] && command -v modprobe >/dev/null 2>&1; then
-        modprobe tcp_bbr >/dev/null 2>&1 || true
-    fi
-
-    if [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] && \
-       grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-        BBR_AVAILABLE="1"
-    fi
-}
-
-choose_qdisc() {
-    QDISC=""
-    QDISC_ORIGINAL=""
-
-    if [ "$DRY_RUN" = "1" ]; then
-        QDISC="fq"
-        return
-    fi
-
-    QDISC_ORIGINAL="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-
-    if command -v modprobe >/dev/null 2>&1; then
-        modprobe sch_fq >/dev/null 2>&1 || true
-    fi
-    if sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1; then
-        QDISC="fq"
-        return
-    fi
-
-    if command -v modprobe >/dev/null 2>&1; then
-        modprobe sch_fq_codel >/dev/null 2>&1 || true
-    fi
-    if sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1; then
-        QDISC="fq_codel"
-        warn "内核不支持 fq，已回退到 fq_codel。"
-        return
-    fi
-
-    if [ -n "$QDISC_ORIGINAL" ]; then
-        sysctl -w "net.core.default_qdisc=$QDISC_ORIGINAL" >/dev/null 2>&1 || true
-    fi
-
-    warn "无法修改默认 qdisc；可能受容器权限或内核限制。"
 }
 
 select_profile() {
-    EFFECTIVE_PROFILE="$PROFILE"
-    if [ "$PROFILE" = "auto" ]; then
-        if [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -lt 768 ]; then
-            EFFECTIVE_PROFILE="small"
-        elif [ "$MEM_MB" -ge 4096 ] && [ "$CPU_COUNT" -ge 4 ]; then
-            EFFECTIVE_PROFILE="performance"
-        else
-            EFFECTIVE_PROFILE="balanced"
-        fi
+    if [ "$MEM_MB" -le 128 ]; then auto=tiny; memcap=4
+    elif [ "$MEM_MB" -le 256 ]; then auto=tiny; memcap=8
+    elif [ "$MEM_MB" -le 512 ]; then auto=small; memcap=16
+    elif [ "$MEM_MB" -le 1024 ]; then auto=standard; memcap=32
+    elif [ "$MEM_MB" -le 2048 ]; then auto=balanced; memcap=64
+    elif [ "$MEM_MB" -le 4096 ]; then auto=balanced-plus; memcap=64
+    else auto=balanced-plus; memcap=128
     fi
-
+    EFFECTIVE_PROFILE=$PROFILE
+    [ "$PROFILE" != auto ] || EFFECTIVE_PROFILE=$auto
     case "$EFFECTIVE_PROFILE" in
-        small)
-            BASE_BUFFER_MIB=16
-            PROFILE_BUFFER_CAP_MIB=32
-            SOMAXCONN=4096
-            SYN_BACKLOG=4096
-            NETDEV_BACKLOG=4096
-            FILE_MAX=262144
-            NOFILE_LIMIT=131072
-            TCP_WMEM_DEFAULT=32768
-            ;;
-        balanced)
-            BASE_BUFFER_MIB=32
-            PROFILE_BUFFER_CAP_MIB=64
-            SOMAXCONN=8192
-            SYN_BACKLOG=8192
-            if [ "$CPU_COUNT" -ge 2 ]; then NETDEV_BACKLOG=16384; else NETDEV_BACKLOG=8192; fi
-            FILE_MAX=524288
-            NOFILE_LIMIT=262144
-            TCP_WMEM_DEFAULT=65536
-            ;;
-        performance)
-            BASE_BUFFER_MIB=64
-            PROFILE_BUFFER_CAP_MIB=128
-            SOMAXCONN=16384
-            SYN_BACKLOG=16384
-            if [ "$CPU_COUNT" -ge 4 ]; then NETDEV_BACKLOG=32768; else NETDEV_BACKLOG=16384; fi
-            FILE_MAX=1048576
-            NOFILE_LIMIT=524288
-            TCP_WMEM_DEFAULT=65536
-            ;;
+        # Baseline MiB, profile cap, listen/SYN queue, network backlog, file-max floor.
+        tiny)          set -- 8 8 1024 1024 65536 ;;
+        small)         set -- 16 16 4096 4096 262144 ;;
+        standard)      set -- 16 32 4096 8192 262144 ;;
+        balanced)      set -- 32 64 8192 8192 524288 ;;
+        balanced-plus) set -- 32 64 8192 16384 524288 ;;
+        performance)   set -- 64 128 16384 32768 1048576 ;;
     esac
-
-    # Memory safety cap. This limits the maximum per-socket ceiling, not an immediate allocation.
-    if [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -le 512 ]; then
-        MEMORY_BUFFER_CAP_MIB=16
-    elif [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -le 1024 ]; then
-        MEMORY_BUFFER_CAP_MIB=32
-    elif [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -le 2048 ]; then
-        MEMORY_BUFFER_CAP_MIB=64
-    else
-        MEMORY_BUFFER_CAP_MIB=128
-    fi
-
-    BUFFER_CAP_MIB="$PROFILE_BUFFER_CAP_MIB"
-    if [ "$MEMORY_BUFFER_CAP_MIB" -lt "$BUFFER_CAP_MIB" ]; then
-        BUFFER_CAP_MIB="$MEMORY_BUFFER_CAP_MIB"
-    fi
+    BASE_BUFFER_MIB=$1
+    if [ "$EFFECTIVE_PROFILE" = tiny ] && [ "$memcap" -eq 4 ]; then BASE_BUFFER_MIB=4; fi
+    BUFFER_CAP_MIB=$2
+    SOMAXCONN=$3
+    NETDEV_BACKLOG=$4
+    FILE_MAX=$5
+    [ "$BUFFER_CAP_MIB" -le "$memcap" ] || BUFFER_CAP_MIB=$memcap
+    if [ "$CPU_COUNT" -lt 2 ] && [ "$NETDEV_BACKLOG" -gt 8192 ]; then NETDEV_BACKLOG=8192; fi
+    if [ "$CPU_COUNT" -lt 4 ] && [ "$NETDEV_BACKLOG" -gt 16384 ]; then NETDEV_BACKLOG=16384; fi
 }
 
 next_buffer_tier() {
@@ -590,7 +403,7 @@ next_buffer_tier() {
 }
 
 calculate_buffer() {
-    BUFFER_SOURCE="profile default"
+    BUFFER_SOURCE="档位基线"
     BUFFER_MIB="$BASE_BUFFER_MIB"
     REQUIRED_BUFFER_MIB=""
 
@@ -606,12 +419,12 @@ calculate_buffer() {
         if [ "$BUFFER_MIB" -lt "$BASE_BUFFER_MIB" ]; then
             BUFFER_MIB="$BASE_BUFFER_MIB"
         fi
-        BUFFER_SOURCE="bandwidth/RTT calculation"
+        BUFFER_SOURCE="带宽与 RTT"
     fi
 
     if [ -n "$BUFFER_OVERRIDE_MIB" ]; then
         BUFFER_MIB="$BUFFER_OVERRIDE_MIB"
-        BUFFER_SOURCE="manual override"
+        BUFFER_SOURCE="手动指定"
     fi
 
     if [ "$BUFFER_MIB" -gt "$BUFFER_CAP_MIB" ]; then
@@ -620,64 +433,6 @@ calculate_buffer() {
     fi
 
     BUFFER_BYTES=$((BUFFER_MIB * 1024 * 1024))
-}
-
-sysctl_exists() {
-    key_path="$(printf "%s" "$1" | tr '.' '/')"
-    [ -e "/proc/sys/$key_path" ]
-}
-
-emit_sysctl() {
-    key="$1"
-    value="$2"
-    file="$3"
-    if sysctl_exists "$key"; then
-        printf "%s = %s\n" "$key" "$value" >> "$file"
-    else
-        warn "内核不存在参数，跳过：$key"
-    fi
-}
-
-backup_one() {
-    path="$1"
-    rel="${path#/}"
-    if [ -e "$path" ]; then
-        mkdir -p "$RUN_BACKUP/$(dirname "$rel")" || { error "无法创建备份目录。"; exit 1; }
-        cp -p "$path" "$RUN_BACKUP/$rel" || { error "无法备份：$path"; exit 1; }
-        printf "%s|present\n" "$path" >> "$RUN_BACKUP/manifest"
-    else
-        printf "%s|absent\n" "$path" >> "$RUN_BACKUP/manifest"
-    fi
-}
-
-snapshot_runtime_sysctls() {
-    : > "$RUN_BACKUP/runtime-sysctl"
-    for key in \
-        net.core.default_qdisc \
-        net.ipv4.tcp_congestion_control \
-        net.ipv4.tcp_fastopen \
-        net.ipv4.tcp_slow_start_after_idle \
-        net.ipv4.tcp_mtu_probing \
-        net.ipv4.tcp_syncookies \
-        net.ipv4.tcp_window_scaling \
-        net.ipv4.tcp_moderate_rcvbuf \
-        net.ipv4.tcp_keepalive_time \
-        net.ipv4.tcp_keepalive_intvl \
-        net.ipv4.tcp_keepalive_probes \
-        net.core.somaxconn \
-        net.core.netdev_max_backlog \
-        net.ipv4.tcp_max_syn_backlog \
-        net.ipv4.ip_local_port_range \
-        net.core.rmem_max \
-        net.core.wmem_max \
-        net.ipv4.tcp_rmem \
-        net.ipv4.tcp_wmem \
-        fs.file-max; do
-        if sysctl_exists "$key"; then
-            value="$(sysctl -n "$key" 2>/dev/null || true)"
-            [ -n "$value" ] && printf "%s|%s\n" "$key" "$value" >> "$RUN_BACKUP/runtime-sysctl"
-        fi
-    done
 }
 
 # Only one classless default root is eligible. Ignore volatile refcnt.
@@ -732,16 +487,12 @@ preflight_fq_interface() {
 apply_interface_fq() {
     [ -n "$FQ_IFACE" ] || return 0
     case "$FQ_BEFORE" in "qdisc fq "*) return 0 ;; esac
-    if [ "$QDISC" != "fq" ]; then
-        error "FQ 默认算法未成功启用，不修改实际网卡队列。"
-        return 1
-    fi
     fq_current="$(single_qdisc_signature "$FQ_IFACE")" || return 1
     if [ "$fq_current" != "$FQ_BEFORE" ]; then
         error "网卡队列在预检后发生变化，拒绝覆盖。"
         return 1
     fi
-    printf '%s|%s\n' "$FQ_IFACE" "$FQ_BEFORE" > "$RUN_BACKUP/interface-fq-before" || return 1
+    printf '%s|%s\n' "$FQ_IFACE" "$FQ_BEFORE" > "$TX/interface-fq-before" || return 1
     warn "即将切换 $FQ_IFACE 的实时队列，可能短暂丢包；不会创建开机切换任务。"
     if ! tc qdisc replace dev "$FQ_IFACE" root handle 1f01: fq; then
         error "实际网卡 FQ 切换失败，请检查 tc 输出。"
@@ -752,22 +503,23 @@ apply_interface_fq() {
         "qdisc fq 1f01: root"|"qdisc fq 1f01: root "*) ;;
         *) error "未能确认实际 FQ 队列，保留快照供人工检查。"; return 1 ;;
     esac
-    printf '%s\n' "$fq_after" > "$RUN_BACKUP/interface-fq-after" || return 1
+    printf '%s\n' "$fq_after" > "$TX/interface-fq-after" || return 1
     info "已切换 $FQ_IFACE 实际 root qdisc 为 FQ（仅运行时，支持受限回滚）。"
     return 0
 }
 
 restore_interface_fq() {
-    [ -f "$latest/interface-fq-before" ] || return 0
-    IFS='|' read -r restore_iface restore_before < "$latest/interface-fq-before" || return 1
-    case "$restore_iface" in ""|lo|-*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    [ -f "$snap/interface-fq-before" ] || return 0
+    IFS='|' read -r restore_iface restore_before < "$snap/interface-fq-before" || return 1
+    case "$restore_iface" in ""|lo|.*|-*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
     plain_pfifo_signature "$restore_before" || return 1
     restore_current="$(single_qdisc_signature "$restore_iface")" || return 1
     if [ "$restore_current" = "$restore_before" ]; then
         info "$restore_iface 已恢复原默认队列。"
         return 0
     fi
-    restore_after="$(cat "$latest/interface-fq-after" 2>/dev/null || true)"
+    if [ -f "$snap/interface-fq-restored" ] && [ "$restore_current" = "$(cat "$snap/interface-fq-restored")" ]; then return 0; fi
+    restore_after="$(cat "$snap/interface-fq-after" 2>/dev/null || true)"
     case "$restore_after" in
         "qdisc fq 1f01: root"|"qdisc fq 1f01: root "*) ;;
         *) warn "缺少完整 FQ 切换记录，不自动修改 $restore_iface。"; return 1 ;;
@@ -776,6 +528,7 @@ restore_interface_fq() {
         warn "$restore_iface 队列已被外部改变，不自动覆盖。"
         return 1
     fi
+    [ "$phase" = check ] && return 0
     if ! tc qdisc replace dev "$restore_iface" root pfifo_fast; then
         warn "$restore_iface 原队列类型恢复失败。"
         return 1
@@ -783,6 +536,7 @@ restore_interface_fq() {
     restore_result="$(single_qdisc_signature "$restore_iface")" || return 1
     case "$restore_result" in
         "qdisc pfifo_fast "*" root bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1")
+            printf '%s\n' "$restore_result" > "$snap/interface-fq-restored" || return 1
             info "$restore_iface 已恢复 pfifo_fast 默认队列类型（handle 可能不同）。"
             return 0 ;;
     esac
@@ -798,627 +552,786 @@ qdisc_root_line() {
         }'
 }
 
-snapshot_runtime_qdiscs() {
-    output="$1"
-    : > "$output"
-    command -v tc >/dev/null 2>&1 || return 0
-
-    for iface_path in /sys/class/net/*; do
-        [ -e "$iface_path" ] || continue
-        iface="${iface_path##*/}"
-        qline="$(qdisc_root_line "$iface")"
-        printf "%s|%s\n" "$iface" "$qline" >> "$output"
-    done
-}
-
-snapshot_persistence_state() {
-    : > "$RUN_BACKUP/persistence-state"
-    if [ "$INIT_SYSTEM" = "openrc" ] && command -v rc-update >/dev/null 2>&1; then
-        for service in sysctl procps; do
-            if rc-update show boot 2>/dev/null | awk '{print $1}' | grep -qx "$service"; then
-                printf "%s|enabled\n" "$service" >> "$RUN_BACKUP/persistence-state"
-            else
-                printf "%s|disabled\n" "$service" >> "$RUN_BACKUP/persistence-state"
-            fi
-        done
-    fi
-}
-
-guard_active_qdiscs() {
-    before="$1"
-    after="${RUN_BACKUP:-$STATE_DIR}/qdisc-after.$$"
-    snapshot_runtime_qdiscs "$after"
-    if ! command -v cmp >/dev/null 2>&1; then
-        warn "cmp 不可用，无法核对调优前后的活动 root qdisc。"
-    elif ! cmp -s "$before" "$after"; then
-        warn "检测到调优期间活动 root qdisc 发生变化。本脚本未主动覆盖它，请用 --status 检查。"
-        cp "$after" "$RUN_BACKUP/qdisc-after" 2>/dev/null || true
-    else
-        info "qdisc guard：活动 root qdisc 未被覆盖。"
-    fi
-    rm -f "$after"
-}
-
-create_backup() {
-    timestamp="$(date +%Y%m%d-%H%M%S)"
-    RUN_BACKUP="$BACKUP_DIR/${timestamp}-$$"
-    mkdir -p "$RUN_BACKUP" || { error "无法创建快照：$RUN_BACKUP"; exit 1; }
-    : > "$RUN_BACKUP/manifest"
-
-    backup_one "$CONFIG_FILE"
-    backup_one "$LEGACY_CONFIG"
-    backup_one "/etc/sysctl.conf"
-    backup_one "$LIMITS_FILE"
-    backup_one "$SYSTEMD_SYSTEM_LIMITS"
-    backup_one "$SYSTEMD_USER_LIMITS"
-    backup_one "$PROFILE_FILE"
-    snapshot_runtime_sysctls
-    snapshot_runtime_qdiscs "$RUN_BACKUP/runtime-qdisc"
-    snapshot_persistence_state
-
-    printf "%s\n" "$SCRIPT_VERSION" > "$RUN_BACKUP/version"
-    {
-        echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "pid=$$"
-        echo "profile=$EFFECTIVE_PROFILE"
-        echo "buffer_mib=$BUFFER_MIB"
-        echo "buffer_source=$BUFFER_SOURCE"
-    } > "$RUN_BACKUP/metadata"
-    info "已备份原配置和运行时参数：$RUN_BACKUP"
-}
-
-remove_marked_block() {
-    file="$1"
-    begin="$2"
-    end="$3"
-    [ -f "$file" ] || return 0
-
-    tmp="$(mktemp "${TMPDIR:-/tmp}/vps-optimize.XXXXXX")" || return 1
-    if ! sed "/$begin/,/$end/d" "$file" > "$tmp" 2>/dev/null || ! cat "$tmp" > "$file"; then
-        rm -f "$tmp"
-        return 1
-    fi
-    rm -f "$tmp"
-}
-
-prepare_legacy_cleanup() {
-    # Remove the legacy duplicate block created by the previous script.
-    remove_marked_block "/etc/sysctl.conf" "# BEGIN CHATGPT_BBR_OPTIMIZE" "# END CHATGPT_BBR_OPTIMIZE" || true
-    remove_marked_block "/etc/sysctl.conf" "# BEGIN VPS_NETWORK_OPTIMIZE" "# END VPS_NETWORK_OPTIMIZE" || true
-
-    # A later, adaptive config replaces this fixed legacy file.
-    rm -f "$LEGACY_CONFIG"
-}
-
-write_sysctl_config() {
-    mkdir -p /etc/sysctl.d
-    tmp="$(mktemp /etc/sysctl.d/.99-zz-vps-optimize.XXXXXX)" || {
-        error "无法创建临时 sysctl 配置。"
-        exit 1
-    }
-    : > "$tmp"
-
-    {
-        echo "# VPS Network Optimizer $SCRIPT_VERSION"
-        echo "# Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "# OS: $OS_NAME"
-        echo "# Profile: $EFFECTIVE_PROFILE"
-        echo "# RAM: ${MEM_MB} MiB; CPU: $CPU_COUNT"
-        echo "# Buffer: ${BUFFER_MIB} MiB ($BUFFER_SOURCE)"
-        if [ -n "$BANDWIDTH_MBPS" ]; then
-            echo "# Input: ${BANDWIDTH_MBPS} Mbps, RTT ${RTT_MS} ms, raw target ${REQUIRED_BUFFER_MIB} MiB"
-        fi
-        echo
-    } >> "$tmp"
-
-    if [ -n "$QDISC" ]; then
-        emit_sysctl "net.core.default_qdisc" "$QDISC" "$tmp"
-    fi
-    if [ "$BBR_AVAILABLE" = "1" ]; then
-        emit_sysctl "net.ipv4.tcp_congestion_control" "bbr" "$tmp"
-    fi
-
-    {
-        echo
-        echo "# TCP features"
-    } >> "$tmp"
-    emit_sysctl "net.ipv4.tcp_fastopen" "3" "$tmp"
-    emit_sysctl "net.ipv4.tcp_slow_start_after_idle" "0" "$tmp"
-    emit_sysctl "net.ipv4.tcp_mtu_probing" "1" "$tmp"
-    emit_sysctl "net.ipv4.tcp_syncookies" "1" "$tmp"
-    emit_sysctl "net.ipv4.tcp_window_scaling" "1" "$tmp"
-    emit_sysctl "net.ipv4.tcp_moderate_rcvbuf" "1" "$tmp"
-
-    {
-        echo
-        echo "# Keepalive probes (connection lifecycle timeouts remain kernel defaults)"
-    } >> "$tmp"
-    emit_sysctl "net.ipv4.tcp_keepalive_time" "600" "$tmp"
-    emit_sysctl "net.ipv4.tcp_keepalive_intvl" "30" "$tmp"
-    emit_sysctl "net.ipv4.tcp_keepalive_probes" "5" "$tmp"
-
-    {
-        echo
-        echo "# Connection queues: deliberately bounded for common VPS sizes"
-    } >> "$tmp"
-    emit_sysctl "net.core.somaxconn" "$SOMAXCONN" "$tmp"
-    emit_sysctl "net.core.netdev_max_backlog" "$NETDEV_BACKLOG" "$tmp"
-    emit_sysctl "net.ipv4.tcp_max_syn_backlog" "$SYN_BACKLOG" "$tmp"
-    emit_sysctl "net.ipv4.ip_local_port_range" "10240 65535" "$tmp"
-
-    {
-        echo
-        echo "# Socket/TCP buffer ceilings; TCP receive auto-tuning remains enabled"
-    } >> "$tmp"
-    emit_sysctl "net.core.rmem_max" "$BUFFER_BYTES" "$tmp"
-    emit_sysctl "net.core.wmem_max" "$BUFFER_BYTES" "$tmp"
-    emit_sysctl "net.ipv4.tcp_rmem" "4096 131072 $BUFFER_BYTES" "$tmp"
-    emit_sysctl "net.ipv4.tcp_wmem" "4096 $TCP_WMEM_DEFAULT $BUFFER_BYTES" "$tmp"
-
-    {
-        echo
-        echo "# File handle ceiling"
-    } >> "$tmp"
-    emit_sysctl "fs.file-max" "$FILE_MAX" "$tmp"
-
-    chmod 0644 "$tmp"
-    mv -f "$tmp" "$CONFIG_FILE" || { error "无法写入：$CONFIG_FILE"; rm -f "$tmp"; exit 1; }
-    info "已写入：$CONFIG_FILE"
-}
-
-write_openrc_fallback() {
-    case "$OS_FAMILY:$INIT_SYSTEM" in
-        alpine:*|*:openrc|unknown:*)
-            [ -f /etc/sysctl.conf ] || : > /etc/sysctl.conf
-            {
-                echo
-                echo "# BEGIN VPS_NETWORK_OPTIMIZE"
-                cat "$CONFIG_FILE"
-                echo "# END VPS_NETWORK_OPTIMIZE"
-            } >> /etc/sysctl.conf
-            info "已同步到 /etc/sysctl.conf，确保 OpenRC/精简系统重启后加载。"
-            ;;
+# Only accept known scalar/vector keys. Never evaluate a configuration or a backup as shell.
+tunable() {
+    case "$1" in
+        net.core.default_qdisc|net.ipv4.tcp_congestion_control|net.ipv4.tcp_mtu_probing|\
+        net.core.somaxconn|net.core.netdev_max_backlog|net.ipv4.tcp_max_syn_backlog|\
+        net.core.rmem_max|net.core.wmem_max|net.ipv4.tcp_rmem|net.ipv4.tcp_wmem|fs.file-max) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
-apply_sysctl_file() {
-    file="$1"
-    FAILED_KEYS=0
-
-    while IFS= read -r raw || [ -n "$raw" ]; do
-        line="$(printf "%s" "$raw" | sed 's/#.*$//')"
-        case "$line" in
-            *"="*)
-                key="$(trim "$(printf "%s" "$line" | cut -d= -f1)")"
-                value="$(trim "$(printf "%s" "$line" | sed 's/^[^=]*=//')")"
-                [ -n "$key" ] || continue
-                [ -n "$value" ] || continue
-                if ! sysctl -w "$key=$value" >/dev/null 2>&1; then
-                    warn "无法应用：$key（可能受容器或内核权限限制）"
-                    FAILED_KEYS=$((FAILED_KEYS + 1))
-                fi
-                ;;
-        esac
-    done < "$file"
-}
-
-write_limits() {
-    [ "$NO_LIMITS" = "0" ] || { info "按要求跳过文件句柄限制。"; return; }
-
-    mkdir -p /etc/security/limits.d
-    cat > "$LIMITS_FILE" <<EOF_LIMITS
-# VPS Network Optimizer $SCRIPT_VERSION
-* soft nofile $NOFILE_LIMIT
-* hard nofile $NOFILE_LIMIT
-root soft nofile $NOFILE_LIMIT
-root hard nofile $NOFILE_LIMIT
-EOF_LIMITS
-    chmod 0644 "$LIMITS_FILE"
-
-    if [ "$INIT_SYSTEM" = "systemd" ]; then
-        mkdir -p /etc/systemd/system.conf.d /etc/systemd/user.conf.d
-        cat > "$SYSTEMD_SYSTEM_LIMITS" <<EOF_SYSTEMD
-[Manager]
-DefaultLimitNOFILE=$NOFILE_LIMIT
-EOF_SYSTEMD
-        cat > "$SYSTEMD_USER_LIMITS" <<EOF_SYSTEMD_USER
-[Manager]
-DefaultLimitNOFILE=$NOFILE_LIMIT
-EOF_SYSTEMD_USER
-        systemctl daemon-reexec >/dev/null 2>&1 || true
+read_key() {
+    if command -v sysctl >/dev/null 2>&1; then
+        rk=$(sysctl -n "$1" 2>/dev/null) || return 1
     else
-        mkdir -p /etc/profile.d
-        cat > "$PROFILE_FILE" <<EOF_PROFILE
-# Applied to future interactive login shells.
-ulimit -n $NOFILE_LIMIT 2>/dev/null || true
-EOF_PROFILE
-        chmod 0644 "$PROFILE_FILE"
+        rk=$(cat "/proc/sys/$(printf '%s' "$1" | tr . /)" 2>/dev/null) || return 1
     fi
-
-    info "文件句柄上限设置为：$NOFILE_LIMIT（新登录/服务重启后完全生效）"
+    [ -n "$rk" ] || return 1
+    normalize_sysctl_value "$rk"
 }
 
-restart_persistence_service() {
-    if [ "$INIT_SYSTEM" = "systemd" ]; then
-        systemctl restart systemd-sysctl >/dev/null 2>&1 || true
-    elif [ "$INIT_SYSTEM" = "openrc" ]; then
-        if command -v rc-update >/dev/null 2>&1; then
-            if [ -x /etc/init.d/sysctl ]; then
-                rc-update add sysctl boot >/dev/null 2>&1 || true
-            elif [ -x /etc/init.d/procps ]; then
-                rc-update add procps boot >/dev/null 2>&1 || true
+# An explicitly declared key takes precedence even when its value looks like
+# a distro default. Exclude our own block and a symlink to /etc/sysctl.conf.
+admin_settings() {
+    for f in "$MAIN_FILE" /etc/sysctl.d/*.conf /run/sysctl.d/*.conf; do
+        [ -f "$f" ] && [ "$f" != "$CONFIG_FILE" ] || continue
+        awk -v begin="$BEGIN_TAG" -v end="$END_TAG" '
+            $0==begin {skip=1;next} $0==end {skip=0;next}
+            !skip && /^[ \t]*-?(net[.\/]|fs[.\/])/ && /=/ {
+                sub(/^[ \t]*-?/,""); sub(/[ \t=].*/,""); gsub("/","."); print
+            }' "$f" || return 1
+    done
+}
+
+admin_owns() {
+    printf '%s\n' "$ADMIN_KEYS" | grep -Fqx "$1"
+}
+
+previously_set() {
+    if [ -f "$CONFIG_FILE" ]; then grep -Fqx "$1 = $2" "$CONFIG_FILE"
+    else printf '%s\n' "${existing_block:-}" | grep -Fqx "$1 = $2"
+    fi
+}
+
+# A dry run only reports loaded algorithms. Never test eligibility with sysctl -w.
+propose() {
+    pk=$1
+    goal=$2
+    mode=$3
+    if admin_owns "$pk"; then
+        info "保留管理员配置 $pk"
+        return 0
+    fi
+    if ! old=$(read_key "$pk"); then
+        warn "当前内核未提供可读参数，跳过 $pk"
+        return 0
+    fi
+    case "$mode" in
+        floor|vector)
+            field=$old
+            if [ "$mode" = vector ]; then
+                field=${old##* }
+                prefix=${old% *}
+                case "$prefix" in *" "*) : ;; *) return 1 ;; esac
+                is_uint "${prefix% *}" && is_uint "${prefix#* }" || return 1
+            fi
+            is_uint "$field" || { error "无效的内核值 $pk"; return 1; }
+            # awk also handles file-max values exceeding a 32-bit shell integer.
+            if awk -v a="$field" -v b="$goal" 'BEGIN{exit !(a+0>b+0)}'; then
+                info "保留更高现值 $pk = $old"
+                # Retain an already managed higher ceiling across reboot.
+                previously_set "$pk" "$old" || return 0
+                goal=$field
+            fi
+            if [ "$mode" = vector ]; then goal="$prefix $goal"; fi ;;
+        bbr)
+            case "$old" in cubic|reno|bbr) : ;; *) info "保留现有拥塞控制 $old"; return 0 ;; esac
+            if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+                if [ "$DRY_RUN" = 0 ] && command -v modprobe >/dev/null 2>&1; then
+                    modprobe tcp_bbr >/dev/null 2>&1 || :
+                fi
+                if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+                    warn "尚未检测到 BBR，保留 $old。预览不加载模块。"
+                    return 0
+                fi
+            fi ;;
+        qdisc)
+            case "$old" in
+                fq) : ;;
+                fq_codel)
+                    if previously_set "$pk" "$old"; then goal=$old
+                    else info "保留原默认队列 $old"; return 0
+                    fi ;;
+                pfifo_fast)
+                    if [ "$DRY_RUN" = 1 ]; then
+                        info "当前默认队列 $old。正式执行时检查 fq 支持。"
+                        return 0
+                    fi
+                    if [ ! -d /sys/module/sch_fq ] && ! modprobe sch_fq >/dev/null 2>&1; then
+                        if [ -d /sys/module/sch_fq_codel ] || modprobe sch_fq_codel >/dev/null 2>&1; then
+                            goal=fq_codel
+                        else
+                            warn "未确认可用的 fq 模块，保留 $old。"
+                            return 0
+                        fi
+                    fi ;;
+                *) info "保留原默认队列 $old"; return 0 ;;
+            esac ;;
+    esac
+    PLAN="${PLAN}${pk}|${old}|${goal}
+"
+    if [ "$old" = "$goal" ]; then info "已符合 $pk = $goal"
+    else info "$pk  $old -> $goal"
+    fi
+    return 0
+}
+
+build_plan() {
+    PLAN=""
+    ADMIN_KEYS=$(admin_settings) || { error "无法检查现有 sysctl 配置。"; return 1; }
+    propose net.ipv4.tcp_congestion_control bbr bbr || return 1
+    propose net.core.default_qdisc fq qdisc || return 1
+    propose net.ipv4.tcp_mtu_probing 1 floor || return 1
+    propose net.core.somaxconn "$SOMAXCONN" floor || return 1
+    propose net.ipv4.tcp_max_syn_backlog "$SOMAXCONN" floor || return 1
+    propose net.core.netdev_max_backlog "$NETDEV_BACKLOG" floor || return 1
+    propose net.core.rmem_max "$BUFFER_BYTES" floor || return 1
+    propose net.core.wmem_max "$BUFFER_BYTES" floor || return 1
+    propose net.ipv4.tcp_rmem "$BUFFER_BYTES" vector || return 1
+    propose net.ipv4.tcp_wmem "$BUFFER_BYTES" vector || return 1
+    if [ "$NO_LIMITS" = 0 ]; then propose fs.file-max "$FILE_MAX" floor || return 1; fi
+    [ -n "$PLAN" ] || { error "没有可校验的受管参数，未应用。"; return 1; }
+}
+
+
+# Old Alpine versions also stored a copy in sysctl.conf. Work only on a
+# complete, unambiguous block. Unrelated lines are never selected by sed ranges.
+block_filter() {
+    [ -e "$MAIN_FILE" ] || { if [ "$1" = count ]; then echo 0; fi; return 0; }
+    awk -v b="$BEGIN_TAG" -v e="$END_TAG" -v mode="$1" '
+        $0==b { if(inside || n) bad=1; inside=1; n++; next }
+        $0==e { if(!inside) bad=1; inside=0; next }
+        /# (BEGIN|END) (VPS_NETWORK_OPTIMIZE|CHATGPT_BBR_OPTIMIZE)/ { bad=1 }
+        (inside && mode=="block") || (!inside && mode=="outside") {print}
+        END { if(bad || inside) exit 1; if(mode=="count") print n+0 }
+    ' "$MAIN_FILE"
+}
+
+# Reject unexpected lines even under a familiar header. Accept known 2.1
+# keys when migrating, without re-enabling its system-wide TCP/limits policy.
+managed_format() {
+    awk '
+        NR==1 && /^# VPS Network Optimizer 2[.][12]([.][0-9]+)?$/ {header=1; next}
+        /^# (Generated|OS|Profile|RAM|Buffer|Input): / || /^$/ {next}
+        /^# (TCP features|Keepalive probes |Connection queues:|Socket\/TCP buffer ceilings|File handle ceiling)/ {next}
+        $2!="=" || NF<3 || seen[$1]++ {exit 1}
+        $1 !~ /^(net[.]core[.](default_qdisc|somaxconn|netdev_max_backlog|rmem_max|wmem_max)|net[.]ipv4[.](tcp_(congestion_control|fastopen|slow_start_after_idle|mtu_probing|syncookies|window_scaling|moderate_rcvbuf|keepalive_time|keepalive_intvl|keepalive_probes|max_syn_backlog|rmem|wmem)|ip_local_port_range)|fs[.]file-max)$/ {exit 1}
+        {for(i=3;i<=NF;i++) if($i !~ /^[0-9]+$/ && $i !~ /^(fq|fq_codel|bbr)$/) exit 1; total++}
+        END {if(!header || !total) exit 1}
+    '
+}
+
+valid_id() {
+    case "$1" in
+        v22-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+snapshots() {
+    for entry in "$BACKUP_DIR"/v22-*; do
+        [ -d "$entry" ] && [ ! -L "$entry" ] && [ -f "$entry/ready" ] || continue
+        valid_id "${entry##*/}" && printf '%s\n' "${entry##*/}"
+    done | sort -r
+}
+
+active_ids() {
+    for id in $(snapshots); do
+        [ -f "$BACKUP_DIR/$id/restored-at" ] || printf '%s\n' "$id"
+    done
+}
+
+list_backups() {
+    if [ -d "$STATE_DIR" ] && [ ! -x "$STATE_DIR" ]; then
+        error "查看快照需要 root 权限。"; return 1
+    fi
+    ids=$(snapshots)
+    [ -n "$ids" ] || info "没有新版快照。"
+    for id in $ids; do
+        dir="$BACKUP_DIR/$id"
+        status=可回滚
+        if [ -f "$dir/restored-at" ]; then status=已恢复
+        elif [ ! -f "$dir/committed" ]; then status=中断待恢复
+        fi
+        printf '%s  %s  %s\n' "$id" "$status" "$(cat "$dir/summary" 2>/dev/null || :)"
+    done
+    for dir in "$BACKUP_DIR"/*; do
+        [ -f "$dir/manifest" ] || continue
+        printf '%s  旧版快照，仅供人工核对，缺少修改后记录\n' "${dir##*/}"
+    done
+    return 0
+}
+
+prune_backups() {
+    count=0
+    for id in $(snapshots); do
+        dir="$BACKUP_DIR/$id"
+        [ -f "$dir/committed" ] || continue
+        [ "$(cat "$dir/format" 2>/dev/null)" = v22 ] || continue
+        count=$((count + 1))
+        if [ "$count" -gt 5 ]; then
+            rm -rf "$dir" || warn "清理旧快照失败 $id"
+        fi
+    done
+}
+
+acquire_lock() {
+    for d in "$STATE_DIR" "$BACKUP_DIR"; do
+        if [ -L "$d" ] || ! mkdir -p "$d" || ! chmod 0700 "$d"; then error "无法保护快照目录 $d"; return 1; fi
+    done
+    # Serialize stale-PID cleanup if flock is present. Keep the 2.1.x
+    # directory lock as well, including on minimal systems without flock.
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$STATE_DIR/transaction.lock"
+        flock -n 9 || { error "另一个优化任务正在运行。"; return 1; }
+        if [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ] && [ -f "$LOCK_DIR/pid" ]; then
+            owner=$(sed -n '1p' "$LOCK_DIR/pid")
+            if is_uint "$owner" && [ "${#owner}" -le 9 ] && [ "$owner" -gt 1 ] &&
+               ! kill -0 "$owner" 2>/dev/null && [ ! -d "/proc/$owner" ]; then
+                rm -f "$LOCK_DIR/pid" && rmdir "$LOCK_DIR" || return 1
+                info "已清理失效的任务锁。"
             fi
         fi
     fi
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        error "已有任务或残留锁 $LOCK_DIR，请先核实其中的 PID。"
+        return 1
+    fi
+    LOCK_HELD=1
+    trap 'finish "$?"' EXIT
+    trap 'exit 130' HUP INT TERM
+    printf '%s\n' "$$" > "$LOCK_DIR/pid" || return 1
 }
 
-show_plan() {
-    echo
-    echo "================================================="
-    echo " VPS Network Optimizer $SCRIPT_VERSION - 配置计划"
-    echo "================================================="
-    echo "系统             : $OS_NAME"
-    echo "内核             : $(uname -r)"
-    echo "初始化系统       : $INIT_SYSTEM"
-    echo "虚拟化/容器      : $CONTAINER_TYPE"
-    echo "内存 / CPU       : ${MEM_MB} MiB / ${CPU_COUNT} vCPU"
-    echo "配置档位         : $EFFECTIVE_PROFILE"
-    echo "BBR 可用         : $BBR_AVAILABLE"
-    echo "队列算法         : ${QDISC:-保持系统当前值}"
-    echo "实际网卡 FQ      : ${FQ_IFACE:-不主动修改}（仅运行时）"
-    echo "缓冲区上限       : ${BUFFER_MIB} MiB"
-    echo "缓冲区来源       : $BUFFER_SOURCE"
-    if [ -n "$REQUIRED_BUFFER_MIB" ]; then
-        echo "BDP×2 原始需求   : ${REQUIRED_BUFFER_MIB} MiB"
+new_stage() {
+    for id in $(active_ids); do
+        if [ ! -f "$BACKUP_DIR/$id/committed" ]; then
+            error "检测到中断的调优记录 $id，请先执行 --restore。"
+            return 1
+        fi
+    done
+    stamp=$(date -u +%Y%m%d-%H%M%S) || return 1
+    stamp="v22-$stamp"
+    last=$(snapshots | sed -n '1p')
+    if [ -n "$last" ]; then
+        stamp=$(printf '%s\n' "$stamp" "${last%-*}" | sort -r | sed -n '1p')
     fi
-    echo "somaxconn        : $SOMAXCONN"
-    echo "SYN backlog      : $SYN_BACKLOG"
-    echo "netdev backlog   : $NETDEV_BACKLOG"
-    echo "文件句柄限制     : $NOFILE_LIMIT"
-    echo "================================================="
+    seq=0
+    if [ "${last%-*}" = "$stamp" ]; then
+        seq=$(awk -v n="${last##*-}" 'BEGIN{print n+1}')
+    fi
+    while [ "$seq" -lt 10000 ]; do
+        candidate=$(printf '%s-%04d' "$stamp" "$seq")
+        valid_id "$candidate" || return 1
+        if [ ! -e "$BACKUP_DIR/$candidate" ]; then
+            mkdir "$BACKUP_DIR/$candidate" || return 1
+            STAGE="$BACKUP_DIR/$candidate"
+            break
+        fi
+        seq=$((seq + 1))
+    done
+    [ -n "$STAGE" ] || return 1
+    printf 'v22\n' > "$STAGE/format" &&
+        printf '%s\n' "$SCRIPT_VERSION" > "$STAGE/version" &&
+        printf '%s %s MiB\n' "$EFFECTIVE_PROFILE" "$BUFFER_MIB" > "$STAGE/summary" &&
+        : > "$STAGE/runtime"
+}
+
+# Files in snapshots have a fixed role, never a path supplied by a manifest.
+role_path() {
+    case "$1" in
+        dropin) dest="$CONFIG_FILE" ;;
+        main) dest="$MAIN_FILE" ;;
+        *) return 1 ;;
+    esac
+}
+
+matches() {
+    [ ! -L "$dest" ] || return 1
+    if [ -f "$1.absent" ]; then [ ! -e "$dest" ] || return 1; return 0; fi
+    [ -f "$dest" ] && [ -f "$1" ] && cmp -s "$1" "$dest" &&
+        [ "$(stat -c '%a:%u:%g' "$1")" = "$(stat -c '%a:%u:%g' "$dest")" ]
+}
+
+# Compare again immediately before commit, then rename within the same directory.
+install_image() {
+    from=$1
+    to=$2
+    if matches "$to"; then return 0; fi
+    matches "$from" || { error "文件已被外部修改，保留 $dest"; return 1; }
+    if [ -f "$to.absent" ]; then rm -f "$dest" || return 1; return 0; fi
+    (umask 022; mkdir -p "${dest%/*}") || return 1
+    ATOMIC_TMP=$(mktemp "${dest%/*}/.vps-optimize.XXXXXX") || return 1
+    cp -p "$to" "$ATOMIC_TMP" && matches "$from" && mv -f "$ATOMIC_TMP" "$dest" || return 1
+    ATOMIC_TMP=""
+    matches "$to"
+}
+
+# A snapshot records only files that change. An omitted role is never restored.
+stage_image() {
+    role_path "$1" || return 1
+    base="$STAGE/$1"
+    [ ! -L "$dest" ] || { error "拒绝替换符号链接 $dest"; return 1; }
+    if [ -e "$dest" ]; then
+        [ -f "$dest" ] && cp -p "$dest" "$base.before" || return 1
+        if [ -n "$2" ] && cmp -s "$2" "$dest"; then
+            rm -f "$base.before"
+            return
+        fi
+    else
+        [ -n "$2" ] || return 0
+        : > "$base.before.absent" || return 1
+    fi
+    if [ -z "$2" ]; then
+        : > "$base.after.absent" || return 1
+    else
+        if [ -f "$base.before" ]; then
+            cp -p "$base.before" "$base.after" || return 1
+        else
+            : > "$base.after" && chmod 0644 "$base.after" || return 1
+        fi
+        cat "$2" > "$base.after" || return 1
+    fi
+    : > "$base.changed"
+}
+
+
+check_inputs() {
+    USE_MAIN=0
+    BOOT_SERVICE=""
+    if [ "$INIT_SYSTEM" = openrc ]; then
+        for svc in sysctl procps; do
+            [ -x "/etc/init.d/$svc" ] || continue
+            BOOT_SERVICE=$svc
+            if grep -Fq '/etc/sysctl.conf' "/etc/init.d/$svc" && ! grep -Fq 'sysctl.d' "/etc/init.d/$svc"; then
+                USE_MAIN=1
+            fi
+            break
+        done
+    fi
+    BLOCK_COUNT=$(block_filter count) || { error "$MAIN_FILE 存在异常或旧式标记，保留原文件并停止。"; return 1; }
+    if [ -L "$CONFIG_FILE" ] || { [ -e "$CONFIG_FILE" ] && [ ! -f "$CONFIG_FILE" ]; }; then
+        error "配置路径不是普通文件 $CONFIG_FILE"; return 1
+    fi
+    if [ -f "$CONFIG_FILE" ] && ! managed_format < "$CONFIG_FILE"; then
+        error "同名配置不属于脚本或内容异常，保留 $CONFIG_FILE"; return 1
+    fi
+    existing_block=""
+    if [ "$BLOCK_COUNT" = 1 ]; then
+        existing_block=$(block_filter block) || return 1
+        printf '%s\n' "$existing_block" | managed_format || { error "主文件中的标记块无法确认来源。"; return 1; }
+        if [ -f "$CONFIG_FILE" ] && [ "$existing_block" != "$(cat "$CONFIG_FILE")" ]; then
+            error "两处旧配置不一致，停止自动迁移。"; return 1
+        fi
+    fi
+    if [ "$BLOCK_COUNT" = 1 ] || [ "$USE_MAIN" = 1 ]; then
+        [ ! -L "$MAIN_FILE" ] || { error "拒绝替换主配置符号链接。"; return 1; }
+        if [ -s "$MAIN_FILE" ] && [ -n "$(tail -c 1 "$MAIN_FILE")" ]; then
+            error "主文件末行没有换行，请先核对。"; return 1
+        fi
+    fi
+    return 0
+}
+
+check_managed_files() {
+    # Verify previous after-images, never adopt hand edits as a generated config.
+    seen_dropin=0
+    seen_main=0
+    for id in $(active_ids); do
+        record="$BACKUP_DIR/$id"
+        if [ "$seen_dropin" = 0 ] && [ -f "$record/dropin.changed" ]; then
+            seen_dropin=1
+            role_path dropin
+            matches "$record/dropin.after" || { error "$dest 与最近快照不一致，未覆盖。"; return 1; }
+        fi
+        if [ "$seen_main" = 0 ] && [ -f "$record/main.changed" ]; then
+            seen_main=1
+            # Changes to unrelated main-file lines after migration do not block new drop-ins.
+            if [ "$USE_MAIN" = 1 ] || [ "$BLOCK_COUNT" = 1 ]; then
+                role_path main
+                matches "$record/main.after" || { error "$dest 已修改，未覆盖。"; return 1; }
+            fi
+        fi
+    done
+    return 0
+}
+
+stage_configs() {
+    target="$STAGE/generated"
+    printf '# VPS Network Optimizer %s\n# Profile: %s\n# Buffer: %s MiB\n' \
+        "$SCRIPT_VERSION" "$EFFECTIVE_PROFILE" "$BUFFER_MIB" > "$target" || return 1
+    while IFS='|' read -r key _ want; do
+        [ -n "$key" ] || continue
+        tunable "$key" || return 1
+        printf '%s = %s\n' "$key" "$want" >> "$target" || return 1
+    done <<PLAN_END
+$PLAN
+PLAN_END
+    managed_format < "$target" || return 1
+    if [ "$USE_MAIN" = 1 ] || [ "$BLOCK_COUNT" = 1 ]; then
+        block_filter outside > "$STAGE/merged" || return 1
+        if [ "$USE_MAIN" = 1 ]; then
+            printf '%s\n' "$BEGIN_TAG" >> "$STAGE/merged" &&
+                cat "$target" >> "$STAGE/merged" &&
+                printf '%s\n' "$END_TAG" >> "$STAGE/merged" || return 1
+        fi
+        stage_image main "$STAGE/merged" || return 1
+        rm -f "$STAGE/merged" || return 1
+    fi
+    if [ "$USE_MAIN" = 1 ]; then stage_image dropin "" || return 1
+    else stage_image dropin "$target" || return 1
+    fi
+    rm -f "$target"
+}
+
+service_state() {
+    case "$1" in sysctl|procps) : ;; *) return 1 ;; esac
+    [ -x "/etc/init.d/$1" ] && command -v rc-update >/dev/null 2>&1 || return 1
+    levels=$(rc-update show boot 2>/dev/null) || return 1
+    if printf '%s\n' "$levels" | awk -v s="$1" '$1==s {found=1} END{exit !found}'; then
+        echo enabled
+    else echo disabled
+    fi
+}
+
+enable_openrc() {
+    [ "$INIT_SYSTEM" = openrc ] || return 0
+    if [ -z "$BOOT_SERVICE" ]; then warn "未找到 sysctl 启动服务，重启加载需核实。"; return 0; fi
+    state=$(service_state "$BOOT_SERVICE") || { warn "无法确认 OpenRC 运行级别，保留原状。"; return 0; }
+    [ "$state" = disabled ] || return 0
+    printf '%s\n' "$BOOT_SERVICE" > "$TX/added-service" || return 1
+    rc-update add "$BOOT_SERVICE" boot && [ "$(service_state "$BOOT_SERVICE")" = enabled ]
+}
+
+apply_values() {
+    while IFS='|' read -r k prior requested; do
+        [ -n "$k" ] || continue
+        [ "$prior" != "$requested" ] || continue
+        current=$(read_key "$k") && [ "$current" = "$prior" ] || { error "预检后数值变化 $k"; return 1; }
+        # Record intent before changing the running kernel. Restores are idempotent.
+        printf '%s|%s|%s\n' "$k" "$prior" "$requested" >> "$TX/runtime" || return 1
+        if ! sysctl -w "$k=$requested" >/dev/null || [ "$(read_key "$k")" != "$requested" ]; then
+            error "参数写入或读回失败 $k"
+            return 1
+        fi
+    done <<PLAN_END
+$PLAN
+PLAN_END
+    return 0
+}
+
+verify_plan() {
+    checked=0
+    while IFS='|' read -r k _ expected; do
+        [ -n "$k" ] || continue
+        current=$(read_key "$k") && [ "$current" = "$expected" ] || { error "复核不一致 $k"; return 1; }
+        checked=$((checked + 1))
+    done <<PLAN_END
+$PLAN
+PLAN_END
+    [ "$checked" -gt 0 ]
+}
+
+restore_record() {
+    snap=$1
+    [ ! -L "$snap" ] && [ -f "$snap/ready" ] && [ -f "$snap/runtime" ] &&
+        [ "$(cat "$snap/format" 2>/dev/null)" = v22 ] || { error "快照不完整 $snap"; return 1; }
+    # Preflight the entire record. Recheck before every write to protect later edits.
+    for phase in check write; do
+        for role in main dropin; do
+            [ -f "$snap/$role.changed" ] || continue
+            role_path "$role" || return 1
+            for image in "$snap/$role.before" "$snap/$role.after"; do
+                if [ -L "$image" ] || { [ ! -f "$image" ] && [ ! -f "$image.absent" ]; }; then
+                    error "快照文件不完整 $image"; return 1
+                fi
+            done
+            if ! matches "$snap/$role.before" && ! matches "$snap/$role.after"; then
+                error "回滚冲突，保留已修改的 $dest"
+                return 1
+            fi
+            if [ "$phase" = write ]; then
+                install_image "$snap/$role.after" "$snap/$role.before" || return 1
+            fi
+        done
+        while IFS='|' read -r k before after; do
+            tunable "$k" && [ -n "$before" ] && [ -n "$after" ] || return 1
+            now=$(read_key "$k") || { error "无法读取 $k"; return 1; }
+            [ "$now" != "$before" ] || continue
+            if [ "$now" != "$after" ]; then
+                error "回滚冲突，保留外部修改的 $k"; return 1
+            fi
+            if [ "$phase" = write ]; then
+                sysctl -w "$k=$before" >/dev/null && [ "$(read_key "$k")" = "$before" ] || return 1
+            fi
+        done < "$snap/runtime"
+        if [ -f "$snap/added-service" ]; then
+            svc=$(cat "$snap/added-service") || return 1
+            state=$(service_state "$svc") || return 1
+            if [ "$phase" = write ] && [ "$state" = enabled ]; then
+                rc-update del "$svc" boot && [ "$(service_state "$svc")" = disabled ] || return 1
+            fi
+        fi
+        restore_interface_fq || return 1
+    done
+    while IFS='|' read -r k before after; do
+        [ "$(read_key "$k")" = "$before" ] || { error "恢复后校验失败 $k"; return 1; }
+    done < "$snap/runtime"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$snap/restored-at"
+}
+
+finish() {
+    rc=$1
+    trap - EXIT
+    trap '' HUP INT TERM
+    [ -z "$ATOMIC_TMP" ] || rm -f "$ATOMIC_TMP"
+    if [ -n "$TX" ] && [ -f "$TX/ready" ] && [ ! -f "$TX/committed" ]; then
+        warn "调优未完成，正在撤销本次改动。"
+        if restore_record "$TX"; then
+            info "已撤销本次改动。"
+            rm -rf "$TX"
+        else
+            error "自动恢复未完整完成，已保留快照 $TX，请核对后用 --restore 重试。"
+        fi
+        rc=1
+    fi
+    if [ -n "$STAGE" ] && [ ! -f "$STAGE/ready" ]; then rm -rf "$STAGE"; fi
+    if [ "$LOCK_HELD" = 1 ]; then
+        rm -f "$LOCK_DIR/pid"
+        rmdir "$LOCK_DIR" 2>/dev/null || :
+    fi
+    exit "$rc"
+}
+
+restore_selected() {
+    acquire_lock || return 1
+    available=$(active_ids)
+    [ -n "$available" ] || { error "没有可自动恢复的新版快照。请用 --list-backups 核对。"; return 1; }
+    if [ -n "$RESTORE_ID" ] && ! printf '%s\n' "$available" | grep -Fxq "$RESTORE_ID"; then
+        error "未找到可用快照 $RESTORE_ID"; return 1
+    fi
+    for wanted in $available; do
+        restore_record "$BACKUP_DIR/$wanted" || { error "恢复停止在 $wanted，保留快照。"; return 1; }
+        info "已恢复至 $wanted 调优前。"
+        [ -n "$RESTORE_ID" ] && [ "$RESTORE_ID" != "$wanted" ] || break
+    done
+    return 0
+}
+
+
+show_system() {
+    info "VPS Network Optimizer $SCRIPT_VERSION"
+    printf '系统  %s   内核 %s   %s   %s\n' "$OS_NAME" "$(uname -r)" "$INIT_SYSTEM" "$VIRT"
+    printf '系统可见  %s MiB / %s CPU    选档依据  %s MiB / %s CPU\n' "$HOST_MB" "$HOST_CPUS" "$MEM_MB" "$CPU_COUNT"
+    printf '配置档位  %s    缓冲区目标  %s MiB（%s）\n' "$EFFECTIVE_PROFILE" "$BUFFER_MIB" "$BUFFER_SOURCE"
+    if [ -n "$REQUIRED_BUFFER_MIB" ]; then printf '两倍带宽时延积  %s MiB（最低按 4 计算）\n' "$REQUIRED_BUFFER_MIB"; fi
+    if [ "$MEM_MB" = 0 ]; then warn "无法读取内存信息，禁止正式调优。"; fi
+}
+
+show_qdiscs() {
+    if ! command -v tc >/dev/null 2>&1; then warn "缺少 tc，无法核对实际队列。"; return 0; fi
+    found=0
+    for iface_path in /sys/class/net/*; do
+        [ -e "$iface_path" ] || continue
+        iface=${iface_path##*/}
+        qline=$(qdisc_root_line "$iface")
+        [ -n "$qline" ] || continue
+        printf '  %s  %s\n' "$iface" "$qline"
+        found=1
+    done
+    [ "$found" = 1 ] || warn "未读到活动网卡队列。"
+}
+
+old_limits_notice() {
+    for lf in /etc/security/limits.d/99-vps-optimize.conf /etc/profile.d/99-vps-optimize.sh \
+        /etc/systemd/system.conf.d/99-vps-optimize.conf /etc/systemd/user.conf.d/99-vps-optimize.conf; do
+        if [ -f "$lf" ]; then warn "发现历史句柄配置，保留原状 $lf"; fi
+    done
+}
+
+boot_report() {
+    if [ -f "$CONFIG_FILE" ]; then
+        info "独立配置 $CONFIG_FILE"
+        grep -E '^# (Profile|Buffer|Input):' "$CONFIG_FILE" || :
+        if [ -f "/run/sysctl.d/${CONFIG_FILE##*/}" ]; then warn "发现同名临时配置，请核对启动加载顺序。"; fi
+    elif [ -f "$MAIN_FILE" ] && grep -Fxq "$BEGIN_TAG" "$MAIN_FILE"; then
+        info "系统主配置中存在受管块。"
+    else
+        info "尚无脚本生成的配置。"
+    fi
+    case "$INIT_SYSTEM" in
+        systemd)
+            bootstate=$(systemctl is-enabled systemd-sysctl.service 2>/dev/null || :)
+            case "$bootstate" in
+                static|enabled|indirect) info "systemd-sysctl.service 状态 $bootstate" ;;
+                *) warn "未确认 systemd-sysctl 开机加载，状态 ${bootstate:-未知}。" ;;
+            esac ;;
+        openrc)
+            if [ "$(service_state sysctl)" = enabled ] || [ "$(service_state procps)" = enabled ]; then
+                info "OpenRC 的 boot 运行级别已有参数加载服务。"
+            else warn "未确认 OpenRC 的 boot 运行级别加载 sysctl。"
+            fi ;;
+        *) warn "无法判断本机启动加载方式。" ;;
+    esac
+    check_alpine_module_persistence
+    old_limits_notice
+    info "启动检查仅核对配置与服务，实际重启后可用 --verify 再核实。"
 }
 
 show_status() {
-    detect_os
-    detect_init
-    detect_container
-    detect_resources
-
-    echo "================================================="
-    echo " VPS Network Optimizer - 当前状态"
-    echo "================================================="
-    echo "系统：$OS_NAME"
-    echo "内核：$(uname -r)"
-    echo "内存：${MEM_MB} MiB；CPU：${CPU_COUNT}"
-    echo "容器：$CONTAINER_TYPE"
-    check_kernel_modules
-    check_alpine_module_persistence
-    echo
-
-    for key in \
-        net.ipv4.tcp_available_congestion_control \
-        net.ipv4.tcp_congestion_control \
-        net.core.default_qdisc \
-        net.core.rmem_max \
-        net.core.wmem_max \
-        net.ipv4.tcp_rmem \
-        net.ipv4.tcp_wmem \
-        net.core.somaxconn \
-        net.core.netdev_max_backlog \
-        net.ipv4.tcp_max_syn_backlog \
-        fs.file-max; do
-        sysctl "$key" 2>/dev/null || true
+    printf '\n当前内核参数\n'
+    for k in net.ipv4.tcp_available_congestion_control net.ipv4.tcp_congestion_control net.core.default_qdisc \
+        net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.somaxconn \
+        net.core.netdev_max_backlog net.ipv4.tcp_max_syn_backlog fs.file-max; do
+        current=$(read_key "$k") || current=不可读
+        printf '  %s = %s\n' "$k" "$current"
     done
-
-    echo
-    if [ -f "$CONFIG_FILE" ]; then
-        echo "配置文件：$CONFIG_FILE"
-        grep -E '^# (Profile|Buffer|Input):' "$CONFIG_FILE" 2>/dev/null || true
-    else
-        echo "未发现本脚本配置文件。"
-    fi
-
-    echo
-    echo "活动 root qdisc（脚本默认不直接覆盖）："
-    if command -v tc >/dev/null 2>&1; then
-        for iface_path in /sys/class/net/*; do
-            [ -e "$iface_path" ] || continue
-            iface="${iface_path##*/}"
-            qline="$(qdisc_root_line "$iface")"
-            [ -n "$qline" ] && printf "  %s: %s\n" "$iface" "$qline"
-        done
-    else
-        echo "  tc 命令不可用。"
-    fi
-
-    echo
-    echo "活动 TCP 拥塞控制示例："
+    printf '\n活动网卡根队列\n'
+    show_qdiscs
     if command -v ss >/dev/null 2>&1; then
-        ss -tin 2>/dev/null | grep -m 5 -E 'bbr|cubic|reno' || echo "当前没有可显示的活动 TCP 连接。"
-    else
-        echo "ss 命令不可用。"
+        printf '\n活动 TCP 拥塞算法样本\n'
+        ss -tin 2>/dev/null | awk '$1~/^(cubic|reno|bbr[0-9]*|vegas|dctcp)$/ {hits[$1]++;if(++n==50) exit}
+            END {for(a in hits) print "  "a,hits[a]; if(!n)print "  未取到可识别样本"}'
+    else warn "缺少 ss，无法核实活动 TCP 连接的算法。"
     fi
-
-    find_latest_backup
-    if [ -n "$LATEST_BACKUP" ]; then
-        echo
-        echo "可回滚快照：$LATEST_BACKUP"
-    fi
+    boot_report
+    latest_id=$(active_ids | sed -n '1p')
+    if [ -n "$latest_id" ]; then info "最近可恢复快照 $latest_id"; fi
+    return 0
 }
 
-find_latest_backup() {
-    LATEST_BACKUP=""
-    for candidate in "$BACKUP_DIR"/*; do
-        [ -f "$candidate/manifest" ] || continue
-        [ ! -f "$candidate/restored-at" ] || continue
-        LATEST_BACKUP="$candidate"
-    done
+diagnose() {
+    show_status
+    case "$(read_key net.ipv4.tcp_congestion_control)" in
+        bbr|bbr[0-9]*) info "BBR 已作为新建 TCP 连接的默认算法。" ;;
+        *) if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+               info "BBR 可用，当前默认使用其他算法。"
+           else warn "当前没有检测到已注册的 BBR。"
+           fi ;;
+    esac
+    printf '\n资源和网络累计计数\n'
+    if [ -r /proc/meminfo ]; then
+        awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {printf "  %-15s %.1f MiB\n",$1,$2/1024}' /proc/meminfo
+    fi
+    printf '  当前进程句柄软上限 %s    硬上限 %s\n' "$(ulimit -Sn)" "$(ulimit -Hn)"
+    if [ -r /proc/sys/fs/file-nr ]; then
+        awk 'NF>=3 {print "  系统句柄使用量 / 上限", $1-$2, "/", $3}' /proc/sys/fs/file-nr
+    fi
+    if [ -r /proc/net/snmp ]; then
+        awk '$1=="Tcp:" && !header {for(i=2;i<=NF;i++) pos[$i]=i;header=1;next}
+            $1=="Tcp:" && pos["RetransSegs"] && pos["OutSegs"] {
+                print "  TCP 重传段数",$(pos["RetransSegs"]),"  发出段数",$(pos["OutSegs"]); exit
+            }' /proc/net/snmp
+    fi
+    if [ -r /proc/net/dev ]; then
+        awk 'NR>2 {sub(/^[ \t]+/,"");gsub(/:/," "); if(NF>=17) print "  "$1,"接收丢弃",$5,"发送丢弃",$13,"接收错误",$4,"发送错误",$12}' /proc/net/dev
+    fi
+    info "以上为累计计数，不能直接当作当前链路丢包率。"
 }
 
 verify_current() {
-    detect_os
-    detect_init
-    detect_container
-    detect_resources
-    check_kernel_modules
-    check_alpine_module_persistence
-    VERIFY_FAILURES=0
-    VERIFY_WARNINGS=0
-
-    echo "================================================="
-    echo " VPS Network Optimizer - 验证"
-    echo "================================================="
-
-    if [ ! -f "$CONFIG_FILE" ]; then
-        error "未找到配置文件：$CONFIG_FILE"
+    check_inputs && check_managed_files || return 1
+    if [ -f "$CONFIG_FILE" ]; then
+        contents=$(cat "$CONFIG_FILE") || return 1
+    elif [ "$BLOCK_COUNT" = 1 ]; then
+        contents=$existing_block
+    else
+        error "未找到可验证的配置。"
         return 1
     fi
-
-    while IFS= read -r raw || [ -n "$raw" ]; do
-        line="$(printf "%s" "$raw" | sed 's/#.*$//')"
-        case "$line" in
-            *"="*)
-                key="$(trim "$(printf "%s" "$line" | cut -d= -f1)")"
-                expected="$(trim "$(printf "%s" "$line" | sed 's/^[^=]*=//')")"
-                [ -n "$key" ] || continue
-                actual="$(sysctl -n "$key" 2>/dev/null || true)"
-                actual="$(normalize_sysctl_value "$actual")"
-                expected="$(normalize_sysctl_value "$expected")"
-                if [ "$actual" = "$expected" ]; then
-                    printf "  [OK]   %s = %s\n" "$key" "$actual"
-                else
-                    printf "  [FAIL] %s: 期望 '%s'，当前 '%s'\n" "$key" "$expected" "${actual:-<unavailable>}"
-                    VERIFY_FAILURES=$((VERIFY_FAILURES + 1))
-                fi
-                ;;
-        esac
-    done < "$CONFIG_FILE"
-
-    forbidden='net.ipv4.tcp_mem|vm.min_free_kbytes|net.ipv4.tcp_tw_reuse|net.ipv4.tcp_fin_timeout|net.ipv4.tcp_reordering|net.ipv4.tcp_notsent_lowat|net.core.netdev_budget|net.core.netdev_budget_usecs'
-    if grep -Eq "^[[:space:]]*($forbidden)[[:space:]]*=" "$CONFIG_FILE"; then
-        printf "  [FAIL] 配置文件含默认路径禁止参数\n"
-        VERIFY_FAILURES=$((VERIFY_FAILURES + 1))
-    else
-        printf "  [OK]   未覆盖 tcp_mem/内存阈值/连接生命周期/netdev budget\n"
+    failures=0
+    checked=0
+    while IFS='=' read -r lhs rhs; do
+        case "$lhs" in ""|\#*) continue ;; esac
+        k=$(normalize_sysctl_value "$lhs")
+        expected=$(normalize_sysctl_value "$rhs")
+        if now=$(read_key "$k") && [ "$now" = "$expected" ]; then
+            printf '  [OK] %s = %s\n' "$k" "$now"
+        else
+            error "$k 期望 $expected，当前 ${now:-不可读}"
+            failures=$((failures + 1))
+        fi
+        checked=$((checked + 1))
+    done <<VERIFY_END
+$contents
+VERIFY_END
+    show_qdiscs
+    boot_report
+    if [ "$checked" -lt 1 ] || [ "$failures" -gt 0 ]; then
+        error "校验失败，检查 $checked 项，异常 $failures 项。"
+        return 1
     fi
+    info "验证通过，$checked 项运行值符合当前配置。"
+}
 
-    if command -v tc >/dev/null 2>&1; then
-        echo
-        echo "活动 root qdisc（仅观察）："
-        for iface_path in /sys/class/net/*; do
-            [ -e "$iface_path" ] || continue
-            iface="${iface_path##*/}"
-            qline="$(qdisc_root_line "$iface")"
-            [ -n "$qline" ] && printf "  %s: %s\n" "$iface" "$qline"
-        done
-    else
-        warn "tc 不可用，无法观察活动 qdisc。"
-        VERIFY_WARNINGS=$((VERIFY_WARNINGS + 1))
-    fi
-
-    echo
-    if [ "$VERIFY_FAILURES" -eq 0 ]; then
-        info "验证通过；运行时参数与脚本配置一致（警告 $VERIFY_WARNINGS）。"
+run_apply() {
+    check_inputs && check_managed_files && preflight_fq_interface || return 1
+    old_limits_notice
+    if [ "$DRY_RUN" = 1 ]; then
+        if [ "$IS_CONTAINER" = 1 ]; then warn "容器中仅预览估算，正式执行只诊断。"; fi
+        build_plan || return 1
+        info "预览完成。未写入系统，模块和写权限未实际测试。"
         return 0
     fi
-    error "验证失败：$VERIFY_FAILURES 项不一致（警告 $VERIFY_WARNINGS）。"
-    return 1
-}
-
-restore_latest() {
-    if [ "$(id -u)" != "0" ]; then
-        error "恢复配置需要 root 权限。"
-        exit 1
-    fi
-
-    acquire_lock
-    find_latest_backup
-    latest="$LATEST_BACKUP"
-    if [ -z "$latest" ]; then
-        error "没有找到可恢复的备份。"
-        exit 1
-    fi
-
-    info "正在恢复：$latest"
-    RESTORE_FAILURES=0
-    while IFS='|' read -r path state; do
-        [ -n "$path" ] || continue
-        rel="${path#/}"
-        if [ "$state" = "present" ]; then
-            if ! mkdir -p "$(dirname "$path")" || ! cp -p "$latest/$rel" "$path"; then
-                warn "无法恢复文件：$path"
-                RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
-            fi
-        else
-            if ! rm -f "$path"; then
-                warn "无法移除调优后新建的文件：$path"
-                RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
-            fi
-        fi
-    done < "$latest/manifest"
-
-    if command -v sysctl >/dev/null 2>&1; then
-        if sysctl --system >/dev/null 2>&1; then
-            :
-        else
-            [ -f /etc/sysctl.conf ] && sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
-        fi
-
-        # Restore the exact pre-run runtime values as far as the current environment permits.
-        if [ -f "$latest/runtime-sysctl" ]; then
-            while IFS='|' read -r key value; do
-                [ -n "$key" ] || continue
-                if ! sysctl -w "$key=$value" >/dev/null 2>&1; then
-                    warn "无法恢复运行时参数：$key"
-                    RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
-                fi
-            done < "$latest/runtime-sysctl"
-        fi
-    fi
-
-    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl daemon-reexec >/dev/null 2>&1 || true
-        systemctl restart systemd-sysctl >/dev/null 2>&1 || true
-    fi
-
-    if [ -f "$latest/persistence-state" ] && command -v rc-update >/dev/null 2>&1; then
-        while IFS='|' read -r service state; do
-            [ -n "$service" ] || continue
-            if [ "$state" = "enabled" ]; then
-                if ! rc-update add "$service" boot >/dev/null 2>&1; then
-                    warn "无法恢复 OpenRC 启动状态：$service"
-                    RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
-                fi
-            else
-                if ! rc-update del "$service" boot >/dev/null 2>&1; then
-                    warn "无法恢复 OpenRC 启动状态：$service"
-                    RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
-                fi
-            fi
-        done < "$latest/persistence-state"
-    fi
-
-    if ! restore_interface_fq; then
-        warn "实际网卡队列未能安全回滚，请检查快照和 tc qdisc。"
-        RESTORE_FAILURES=$((RESTORE_FAILURES + 1))
-    fi
-
-    if [ "$RESTORE_FAILURES" -eq 0 ]; then
-        date -u +%Y-%m-%dT%H:%M:%SZ > "$latest/restored-at"
+    [ "$MEM_MB" -gt 0 ] || return 1
+    [ "$KERNEL_MISMATCH" = 0 ] || { error "Alpine 同类内核与模块版本不一致，请先核对运行内核。"; return 1; }
+    acquire_lock && check_inputs && check_managed_files && new_stage || return 1
+    build_plan && stage_configs || return 1
+    TX=$STAGE
+    : > "$TX/ready" || return 1
+    apply_values && verify_plan || return 1
+    for role in dropin main; do
+        [ -f "$TX/$role.changed" ] || continue
+        role_path "$role"
+        install_image "$TX/$role.before" "$TX/$role.after" || return 1
+    done
+    enable_openrc && apply_interface_fq && verify_plan || return 1
+    if [ ! -s "$TX/runtime" ] && [ ! -f "$TX/dropin.changed" ] && [ ! -f "$TX/main.changed" ] &&
+        [ ! -f "$TX/added-service" ] && [ ! -f "$TX/interface-fq-before" ]; then
+        rm -f "$TX/ready" || return 1
+        TX=""
+        info "现有配置已符合目标，无变更，不占用快照。"
     else
-        error "恢复未完整完成：$RESTORE_FAILURES 项失败；快照保留为可再次恢复状态。"
-        return 1
+        : > "$TX/committed" || return 1
+        info "调优完成，已复核 $checked 项。快照 ${TX##*/}。"
+        TX=""
+        STAGE=""
+        prune_backups
     fi
-
-    info "恢复完成。已逐项写回运行时参数，包括调优前的默认 qdisc。"
-    info "qdisc guard：只回滚本脚本明确记录的可选 FQ 切换，不重建其他自定义队列。"
-}
-
-main_apply() {
-    info "VPS Network Optimizer $SCRIPT_VERSION：开始检查系统环境。"
-    if [ "$DRY_RUN" = "0" ] && [ "$(id -u)" != "0" ]; then
-        error "请使用 root 用户运行，例如：sudo sh optimize.sh"
-        exit 1
-    fi
-
-    if [ "$DRY_RUN" = "0" ]; then
-        acquire_lock
-    fi
-
-    detect_os
-    detect_init
-    detect_container
-    detect_pkg_manager
-    detect_resources
-    info "系统：$OS_NAME；内核：$(uname -r)；初始化：$INIT_SYSTEM；内存：$MEM_MB MiB。"
-    check_kernel_modules
-    if [ "$KERNEL_MISMATCH" = "1" ] && [ "$DRY_RUN" = "0" ]; then
-        error "Alpine 当前内核与已安装同类型模块版本不匹配，停止正式优化以保留原配置。重启并确认版本后重试。"
-        return 1
-    fi
-
-    if [ "$DRY_RUN" = "0" ]; then
-        info "检查依赖工具..."
-        ensure_tools
-    elif ! command -v sysctl >/dev/null 2>&1; then
-        warn "dry-run：当前没有 sysctl，仅展示估算配置。"
-    fi
-
-    if ! kernel_version_ok; then
-        warn "内核低于 4.9，BBR 很可能不可用。"
-    fi
-
-    if [ -n "$FQ_IFACE" ]; then
-        preflight_fq_interface || return 1
-    fi
-    detect_bbr
-    select_profile
-    calculate_buffer
-
-    if [ "$DRY_RUN" = "1" ]; then
-        choose_qdisc
-        show_plan
-        if [ "$IS_CONTAINER" = "1" ]; then
-            warn "检测到容器环境；部分 sysctl/BBR 由宿主机控制，实际运行时会逐项尝试并跳过无权限参数。"
-        fi
-        info "dry-run 完成，未修改系统。"
-        return
-    fi
-
-    # Backup before probing/applying qdisc so rollback can restore the exact prior runtime state.
-    create_backup
-    choose_qdisc
-    show_plan
-
-    if [ "$IS_CONTAINER" = "1" ]; then
-        warn "检测到容器环境；部分 sysctl/BBR 由宿主机控制，脚本会逐项尝试并跳过无权限参数。"
-    fi
-
-    prepare_legacy_cleanup
-    write_sysctl_config
-    write_openrc_fallback
-    apply_sysctl_file "$CONFIG_FILE"
-    write_limits
-    restart_persistence_service
-    guard_active_qdiscs "$RUN_BACKUP/runtime-qdisc"
-    interface_rc=0
-    apply_interface_fq || interface_rc=$?
     check_alpine_module_persistence
-
-    echo
-    if [ "$BBR_AVAILABLE" = "1" ]; then
-        current_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-        if [ "$current_cc" = "bbr" ]; then
-            info "BBR 已启用。"
-        else
-            warn "检测到 BBR，但当前未成功切换；请检查容器/内核权限。"
-        fi
-    else
-        warn "当前运行内核未检测到可用 BBR，已保留原拥塞控制算法，其余优化仍已应用。"
-    fi
-
-    if [ "${FAILED_KEYS:-0}" -gt 0 ]; then
-        warn "有 $FAILED_KEYS 个参数无法在当前环境应用。"
-    fi
-
-    info "优化完成。建议重启代理服务；无需强制重启 VPS。"
-    echo "检查命令：sh $0 --status"
-    echo "验证命令：sh $0 --verify"
-    echo "回滚命令：sh $0 --restore"
-    if [ "$interface_rc" -ne 0 ]; then
-        error "常规优化已执行，但请求的实际网卡 FQ 切换未成功完成。"
-        return 1
-    fi
+    info "检查 sh $0 --verify    诊断 sh $0 --diagnose    回滚 sh $0 --restore"
 }
 
 main() {
     parse_args "$@"
     case "$ACTION" in
-        status) show_status ;;
-        verify) verify_current ;;
-        restore) restore_latest ;;
-        apply) main_apply ;;
+        version) printf '%s\n' "$SCRIPT_VERSION"; return 0 ;;
+        help) usage; return 0 ;;
+        list-backups) list_backups; return ;;
     esac
+    [ "$(uname -s)" = Linux ] || { error "仅支持 Linux。"; return 1; }
+    detect_os
+    detect_init
+    detect_container
+    detect_resources
+    select_profile
+    calculate_buffer
+    show_system
+    check_kernel_modules
+    case "$ACTION" in
+        diagnose) diagnose; return ;;
+        status) show_status; return ;;
+        verify) verify_current; return ;;
+    esac
+    if [ "$DRY_RUN" = 0 ]; then
+        if [ "$IS_CONTAINER" = 1 ]; then
+            warn "检测到容器，已跳过写操作和模块加载。"
+            diagnose
+            return 3
+        fi
+        if awk '$5=="/proc/sys" && $6~/^ro(,|$)/ {ro=1} END{exit !ro}' /proc/self/mountinfo 2>/dev/null; then
+            warn "内核参数目录为只读，已跳过写操作。"
+            diagnose
+            return 3
+        fi
+        [ "$(id -u)" = 0 ] || { error "写入需要 root。可先运行 --dry-run。"; return 1; }
+        for tool in sysctl awk sed grep cmp cp stat mktemp sort; do
+            command -v "$tool" >/dev/null 2>&1 || { error "缺少 $tool，请用本机包管理器安装后重试。"; return 1; }
+        done
+    fi
+    if [ "$ACTION" = restore ]; then restore_selected; else run_apply; fi
 }
 
 main "$@"
