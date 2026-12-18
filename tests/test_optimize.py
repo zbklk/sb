@@ -55,6 +55,11 @@ esac
 """
 
 PFIFO = "qdisc pfifo_fast 0: root refcnt 2 bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1\n"
+MQ = """qdisc mq 0: root refcnt 3
+qdisc fq 0: parent :1 limit 10000p
+qdisc fq_codel 0: parent :2 limit 10240p
+qdisc clsact ffff: parent ffff:fff1
+"""
 LEGACY = """# VPS Network Optimizer 2.1.1
 # Profile: small
 # Buffer: 16 MiB (profile default)
@@ -212,7 +217,7 @@ class OptimizerTests(unittest.TestCase):
         }
 
     def test_read_only(self):
-        self.assertEqual(self.call("--version").strip(), "2.2.0")
+        self.assertEqual(self.call("--version").strip(), "2.2.1")
         for a in ("--help", "--dry-run", "--list-backups", "--status", "--diagnose"):
             output = self.call(a)
             if a == "--diagnose":
@@ -231,6 +236,11 @@ class OptimizerTests(unittest.TestCase):
             "--restore --status",
             "--restore ../bad",
             "--restore --no-limits",
+            "--restore-preview ../bad",
+            "--restore-preview --restore",
+            "--restore-preview --dry-run",
+            "--prefer-fq --restore-preview",
+            "--status --prefer-fq",
             "--status --fq-interface eth0",
             "--buffer-mib 0",
             "--rtt 20",
@@ -565,6 +575,233 @@ class OptimizerTests(unittest.TestCase):
         )
         self.call(code=1)
         self.assertFalse(self.writes)
+
+    def test_unreadable_snapshots_are_not_silently_verified(self):
+        self.call()
+        state = self.backups.parent
+        before = self.conf.read_text()
+        self.conf.write_text(before.replace("# Buffer: 16", "# Buffer: 19"))
+        self.call("--verify", code=1)  # readable snapshot detects the edit
+        # Root can traverse mode 000. On root-only runners emulate EACCES on
+        # this test copy while retaining the normal read-only validation path.
+        state.chmod(0)
+        try:
+            if os.access(state, os.X_OK):
+                self.script.write_text(self.script.read_text().replace(
+                    '[ ! -x "$sd" ]', '[ "$sd" = "$STATE_DIR" ]'
+                ))
+            out = self.call("--verify", code=4)
+            self.assertIn("仅完成部分校验", out)
+            self.assertNotIn("验证通过", out)
+            self.assertFalse(self.writes)
+            self.assertIn("已跳过快照", self.call("--dry-run"))
+            self.assertFalse(self.writes)
+            for arg in ("--restore-preview", "--list-backups"):
+                self.call(arg, code=1)
+                self.assertFalse(self.writes)
+            self.key("net.ipv4.tcp_mtu_probing").write_text("0\n")
+            self.assertIn("校验失败", self.call("--verify", code=1))
+        finally:
+            state.chmod(0o700)
+
+    def test_temporary_high_values_preserve_boot_policy(self):
+        self.ram(965)
+        self.call("--bandwidth", "2000", "--rtt", "163")
+        prior, ids = self.conf.read_bytes(), self.ids()
+        self.assertIn(b"# Buffer: 32 MiB", prior)
+        self.key("net.ipv4.tcp_wmem").write_text("4096 16384 67108864\n")
+        self.key("net.core.wmem_max").write_text("67108864\n")
+        before = self.current()
+        for args in (["--dry-run"], []):
+            out = self.call("--buffer-mib", "32", *args)
+            self.assertIn("保留原持久化值 4096 16384 33554432", out)
+            self.assertIn("保留原持久化值 33554432", out)
+            self.assertNotIn("将移除受管项", out)
+            self.assertEqual(self.current(), before)
+            self.assertEqual(self.conf.read_bytes(), prior)
+            self.assertEqual(self.ids(), ids)
+            self.assertFalse(self.writes)
+        self.assertIn("67108864", self.call("--verify", code=1))
+        self.key("net.ipv4.tcp_wmem").write_text("4096 16384 33554432\n")
+        self.key("net.core.wmem_max").write_text("33554432\n")
+        self.call("--verify")
+
+    def test_high_value_in_openrc_main_config_survives_other_changes(self):
+        self.alpine()
+        (self.root / "etc/init.d/sysctl").write_text(f"sysctl -p {self.master}\n")
+        self.call("--buffer-mib", "8")
+        self.key("net.ipv4.tcp_wmem").write_text("4096 32768 67108864\n")
+        self.call("--buffer-mib", "16")
+        data = self.master.read_text()
+        self.assertIn("tcp_wmem = 4096 16384 8388608", data)
+        self.assertIn("net.core.rmem_max = 16777216", data)
+        self.assertNotIn("67108864", data)
+        self.assertFalse(self.conf.exists())
+
+    def test_managed_removals_shown_in_preview(self):
+        self.conf.write_text(LEGACY)
+        out = self.call("--dry-run")
+        self.assertIn("将移除受管项 net.ipv4.tcp_keepalive_time", out)
+        self.assertEqual(self.conf.read_text(), LEGACY)
+        self.assertFalse(self.writes)
+        self.call()
+        self.master.write_text("net.core.wmem_max = 67108864\n")
+        out = self.call("--dry-run")
+        self.assertIn("将移除受管项 net.core.wmem_max", out)
+        self.assertIn(f"{self.master}:1", out)
+        self.assertFalse(self.writes)
+        self.call()
+        self.assertNotIn("net.core.wmem_max", self.conf.read_text())
+
+    def test_admin_source_lines_and_link_deduplication(self):
+        self.master.write_text("# keep\n-net/core/default_qdisc = fq_codel\n")
+        alias = self.conf.parent / "99-sysctl.conf"
+        alias.symlink_to(self.master)
+        manual = self.root / "run/sysctl.d/70 other.conf"
+        manual.parent.mkdir()
+        manual.write_text("net.core.default_qdisc=fq_codel\n")
+        self.key("net.core.default_qdisc").write_text("fq_codel\n")
+        for args in (["--dry-run", "--prefer-fq"], ["--status"], ["--prefer-fq"]):
+            out = self.call(*args)
+            self.assertEqual(out.count(f"{self.master}:2"), 1)
+            self.assertIn(f"{manual}:1", out)
+            self.assertNotIn(str(alias), out)
+        self.assertNotIn("default_qdisc", self.conf.read_text())
+        alias.unlink()
+        alias.symlink_to(self.conf)
+        previous = self.conf.read_bytes()
+        self.call()
+        self.assertEqual(previous, self.conf.read_bytes())
+
+    def test_mq_children_status_and_no_implicit_replacement(self):
+        (self.root / "qdisc").write_text(MQ)
+        self.call()
+        for args in [("--status",), ("--diagnose",), ("--verify",)]:
+            out = self.call(*args)
+            self.assertIn("net.ipv4.tcp_mtu_probing = 1", out)
+            self.assertIn("可见子队列 2，使用 fq 的有 1", out)
+            self.assertIn("fq_codel 0: parent :2", out)
+            self.assertIn("附加队列  qdisc clsact", out)
+            self.assertFalse(self.writes)
+        out = self.call("--fq-interface", "eth0", "--prefer-fq", code=1)
+        self.assertIn("mq 多队列", out)
+        self.assertFalse(self.writes)
+        self.assertEqual((self.root / "qdisc").read_text(), MQ)
+
+    def test_prefer_fq_is_opt_in_and_only_changes_default(self):
+        q = self.key("net.core.default_qdisc")
+        q.write_text("fq_codel\n")
+        iface = self.root / "qdisc"
+        live = "qdisc fq_codel 0: root refcnt 2 limit 10240p\n"
+        iface.write_text(live)
+        self.call()
+        self.assertEqual(q.read_text(), "fq_codel\n")
+        self.assertNotIn("default_qdisc", self.conf.read_text())
+        out = self.call("--dry-run", "--prefer-fq")
+        self.assertIn("fq_codel -> fq", out)
+        self.assertFalse(self.writes)
+        self.call("--prefer-fq")
+        self.assertFalse(any(w.startswith("tc ") for w in self.writes))
+        self.assertEqual(iface.read_text(), live)
+        self.assertEqual(q.read_text(), "fq\n")
+        self.assertIn("net.core.default_qdisc = fq\n", self.conf.read_text())
+        ids = self.ids()
+        self.call("--prefer-fq")
+        self.assertEqual(self.ids(), ids)
+        self.call("--restore")
+        self.assertEqual(q.read_text(), "fq_codel\n")
+
+    def test_prefer_fq_keeps_custom_and_unavailable_defaults(self):
+        q = self.key("net.core.default_qdisc")
+        (self.mocks / "modprobe").write_text("#!/bin/sh\nexit 1\n")
+        for initial in ("fq_codel", "cake", "htb", "mq"):
+            q.write_text(initial + "\n")
+            out = self.call("--prefer-fq")
+            if initial == "fq_codel":
+                self.assertIn("未确认可用的 fq", out)
+            self.assertEqual(q.read_text().strip(), initial)
+            self.assertNotIn("default_qdisc", self.conf.read_text())
+            self.call("--restore")
+
+    def preview(self, *args, code=0):
+        def snapshot():
+            return {
+                p.relative_to(self.root): (
+                    p.stat().st_mode, p.stat().st_mtime_ns,
+                    p.read_bytes() if p.is_file() else None,
+                )
+                for p in self.root.rglob("*") if p != self.log
+            }
+
+        before = snapshot()
+        out = self.call("--restore-preview", *args, code=code)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(self.writes)
+        return out
+
+    def test_preview_empty_invalid_and_multi_step(self):
+        self.assertIn("没有可自动恢复", self.preview(code=1))
+        self.assertFalse(self.backups.parent.exists())
+        starting = self.current()
+        for value in ("4", "8", "16"):
+            self.call("--buffer-mib", value)
+        first, second, third = self.ids()
+        single = self.preview()
+        self.assertIn(third, single)
+        self.assertNotIn(second, single)
+        self.assertIn("16777216 -> 8388608", single)
+        partial = self.preview(second)
+        self.assertNotIn(first, partial)
+        self.assertIn("8388608 -> 4194304", partial)
+        chain = self.preview(first)
+        self.assertLess(chain.index(third), chain.index(second))
+        self.assertLess(chain.index(second), chain.index(first))
+        self.assertIn("将删除本次新增文件", chain)
+        self.preview("v22-20000101-000000-0000", code=1)
+        self.call("--restore", first)
+        self.assertEqual(self.current(), starting)
+        self.assertFalse(self.conf.exists())
+
+    def test_preview_conflicts_and_apply_recheck(self):
+        self.call()
+        self.preview()
+        self.conf.write_text(self.conf.read_text() + "# manual\n")
+        self.key("net.core.wmem_max").write_text("777777\n")
+        self.key("net.core.rmem_max").write_text("888888\n")
+        for out in (self.preview(code=1), self.call("--restore", code=1)):
+            self.assertIn(f"回滚冲突 {self.conf}", out)
+            self.assertIn("net.core.rmem_max 当前 [888888]", out)
+            self.assertIn("net.core.wmem_max 当前 [777777]", out)
+            self.assertIn("快照 [16777216]，目标 [212992]", out)
+        self.assertFalse(self.writes)
+        self.assertIn("# manual", self.conf.read_text())
+
+    def test_preview_detects_conflict_only_in_older_record(self):
+        self.call("--buffer-mib", "8")
+        oldest = self.ids()[0]
+        self.call("--buffer-mib", "16")
+        self.key("net.ipv4.tcp_congestion_control").write_text("custom\n")
+        self.preview()
+        out = self.preview(oldest, code=1)
+        self.assertIn("回滚冲突 net.ipv4.tcp_congestion_control", out)
+        self.assertIn(f"预览停止在 {oldest}", out)
+
+    def test_preview_openrc_and_live_queue(self):
+        self.alpine()
+        (self.root / "boot").unlink()
+        (self.root / "qdisc").write_text(PFIFO)
+        self.call("--fq-interface", "eth0")
+        out = self.preview()
+        self.assertIn("撤销本次新增的 sysctl 开机启动项", out)
+        self.assertIn("fq -> pfifo_fast", out)
+        self.assertTrue((self.root / "boot").is_file())
+        (self.root / "qdisc").write_text("qdisc cake 101: root\n")
+        self.assertIn("回滚冲突 eth0", self.preview(code=1))
+
+    def test_preview_missing_before_image(self):
+        self.call()
+        (self.backups / self.ids()[0] / "dropin.before.absent").unlink()
+        self.assertIn("快照文件不完整", self.preview(code=1))
 
 
 if __name__ == "__main__":

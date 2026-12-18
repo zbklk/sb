@@ -7,7 +7,7 @@ PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 LC_ALL=C
 export LC_ALL
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.2.1"
 CONFIG_FILE="/etc/sysctl.d/99-zz-vps-optimize.conf"
 MAIN_FILE="/etc/sysctl.conf"
 STATE_DIR="/var/lib/vps-optimize"
@@ -22,6 +22,7 @@ RTT_MS=""
 BUFFER_OVERRIDE_MIB=""
 DRY_RUN=0
 NO_LIMITS=0
+PREFER_FQ=0
 FQ_IFACE=""
 RESTORE_ID=""
 LOCK_HELD=0
@@ -35,7 +36,7 @@ error() { printf '[ERROR] %s\n' "$*" >&2; }
 bad_arg() { error "$*"; exit 2; }
 usage() {
     cat <<'HELP'
-VPS Network Optimizer 2.2.0
+VPS Network Optimizer 2.2.1
 用法  sh optimize.sh [选项]
   无参数                 自动选择档位，备份并调优。已识别容器仅诊断。
   --dry-run              只读预览，不装软件、不加载模块、不修改系统
@@ -43,18 +44,21 @@ VPS Network Optimizer 2.2.0
   --bandwidth N --rtt N  单流有效 Mbps 与 RTT 毫秒，按 2 倍带宽时延积估算
   --buffer-mib N         4 至 256 MiB 目标，仍受档位和内存上限约束，保留更高现值
   --no-limits            跳过 fs.file-max，所有档位均不改 PAM、登录和 systemd 限制
+  --prefer-fq            允许将未被管理员指定的默认 fq_codel 改为 fq，不替换实时队列
   --fq-interface IFACE   仅显式切换默认单一 pfifo_fast，可能短暂掉包，建议保留 VNC
   --status               查看资源、内核参数和网卡实际队列
   --diagnose             只读检查网络计数、内存、Swap、句柄、模块和启动配置
-  --verify               校验有效配置、运行值及受管文件
+  --verify               校验受管参数和可访问的快照，另列网卡根队列及子队列
   --list-backups         列出快照，默认保留最近五个完整新版快照
+  --restore-preview [ID] 只读预览回滚范围、变更和冲突，不加锁、不写入
   --restore [ID]         回滚最近一次改动，或从最新回滚至指定快照之前
   --version              显示版本
   -h, --help             显示帮助
 
 示例  sh optimize.sh --dry-run --bandwidth 400 --rtt 90
 调优不会重启服务、更换内核、强制改写端口范围、Keepalive 或 Fast Open。
-操作选项互斥。返回码 0 成功，1 失败或配置冲突，2 参数错误，3 已跳过写操作。
+操作选项互斥。返回码 0 成功，1 失败或配置冲突，2 参数错误，3 已跳过写操作，
+4 表示运行值符合配置，但因权限不足等原因未完成快照校验。
 HELP
 }
 
@@ -103,10 +107,11 @@ parse_args() {
                 esac
                 shift ;;
             --no-limits) NO_LIMITS=1; tuning=1 ;;
+            --prefer-fq) PREFER_FQ=1; tuning=1 ;;
             --dry-run) DRY_RUN=1; tuning=1 ;;
             --status|--diagnose|--verify|--list-backups) select_action "${1#--}" ;;
-            --restore)
-                select_action restore
+            --restore|--restore-preview)
+                select_action "${1#--}"
                 case "${2:-}" in
                     ""|-*) : ;;
                     *) RESTORE_ID=$2; shift
@@ -467,7 +472,8 @@ preflight_fq_interface() {
         return 1
     fi
     FQ_BEFORE="$(single_qdisc_signature "$FQ_IFACE")" || {
-        error "$FQ_IFACE 队列不可识别或包含多个队列，拒绝覆盖。"
+        error "$FQ_IFACE 可能包含多队列或附加规则，拒绝覆盖。"
+        show_interface_queues "$FQ_IFACE" || :
         return 1
     }
     case "$FQ_BEFORE" in
@@ -475,6 +481,9 @@ preflight_fq_interface() {
             info "$FQ_IFACE 已使用 FQ，保留原有队列及参数。"
             return 0
             ;;
+        "qdisc fq_codel "*)
+            error "$FQ_IFACE 使用 fq_codel，保留实时队列。可单独用 --prefer-fq --dry-run 预览默认队列。"
+            return 1 ;;
     esac
     if ! plain_pfifo_signature "$FQ_BEFORE"; then
         error "$FQ_IFACE 非未自定义的默认 pfifo_fast 队列，拒绝覆盖：$FQ_BEFORE"
@@ -513,7 +522,9 @@ restore_interface_fq() {
     IFS='|' read -r restore_iface restore_before < "$snap/interface-fq-before" || return 1
     case "$restore_iface" in ""|lo|.*|-*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
     plain_pfifo_signature "$restore_before" || return 1
-    restore_current="$(single_qdisc_signature "$restore_iface")" || return 1
+    restore_current=$(projected_value "qdisc:$restore_iface" || single_qdisc_signature "$restore_iface") || {
+        error "无法核对 $restore_iface 的单一根队列，保留当前队列。"; return 1
+    }
     if [ "$restore_current" = "$restore_before" ]; then
         info "$restore_iface 已恢复原默认队列。"
         return 0
@@ -525,8 +536,13 @@ restore_interface_fq() {
         *) warn "缺少完整 FQ 切换记录，不自动修改 $restore_iface。"; return 1 ;;
     esac
     if [ "$restore_current" != "$restore_after" ]; then
-        warn "$restore_iface 队列已被外部改变，不自动覆盖。"
+        error "回滚冲突 $restore_iface 当前 [$restore_current]，快照 [$restore_after]，目标 [$restore_before]。"
         return 1
+    fi
+    if [ "$ACTION" = restore-preview ]; then
+        info "网卡 $restore_iface：fq -> pfifo_fast（可能短暂掉包）"
+        project_value "qdisc:$restore_iface" "$restore_before"
+        return 0
     fi
     [ "$phase" = check ] && return 0
     if ! tc qdisc replace dev "$restore_iface" root pfifo_fast; then
@@ -543,11 +559,23 @@ restore_interface_fq() {
     return 1
 }
 
-qdisc_root_line() {
-    tc qdisc show dev "$1" 2>/dev/null | awk '
-        $1 == "qdisc" {
-            for (i = 1; i <= NF; i++) {
-                if ($i == "root") { print; exit }
+# One dump per interface. mq may have heterogeneous leaves plus ingress/clsact.
+show_interface_queues() {
+    iq_dump=$(tc qdisc show dev "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$iq_dump" | awk -v dev="$1" '
+        $1=="qdisc" && $4=="root" {root=$2; rootline=$0; next}
+        $1=="qdisc" && $4=="parent" {
+            if ($2=="ingress" || $2=="clsact") extra[++nextra]=$0
+            else {children[++n]=$0; if ($2=="fq") fq++}
+        }
+        END {
+            if (!rootline) exit 1
+            print "  " dev "  " rootline
+            for (i=1;i<=n;i++) print "    子队列  " children[i]
+            for (i=1;i<=nextra;i++) print "    附加队列  " extra[i]
+            if (root=="mq") {
+                if (n) printf "    mq 多队列：可见子队列 %d，使用 fq 的有 %d，保留根队列。\n", n, fq
+                else print "    mq 多队列：未读到子队列，无法确认实际调度算法。"
             }
         }'
 }
@@ -572,27 +600,41 @@ read_key() {
     normalize_sysctl_value "$rk"
 }
 
-# An explicitly declared key takes precedence even when its value looks like
-# a distro default. Exclude our own block and a symlink to /etc/sysctl.conf.
+# Identify the file rather than the link, including aliases of our own drop-in.
+# Keep the first readable path and line for each declaration, never its value.
+file_identity() {
+    stat -Lc '%d:%i' "$1" 2>/dev/null || readlink -f "$1" 2>/dev/null
+}
+
 admin_settings() {
+    seen_files=""
+    if [ -f "$CONFIG_FILE" ]; then
+        seen_files=$(file_identity "$CONFIG_FILE") || return 1
+    fi
     for f in "$MAIN_FILE" /etc/sysctl.d/*.conf /run/sysctl.d/*.conf; do
         [ -f "$f" ] && [ "$f" != "$CONFIG_FILE" ] || continue
+        identity=$(file_identity "$f") || return 1
+        if printf '%s\n' "$seen_files" | grep -Fqx "$identity"; then continue; fi
+        seen_files="$seen_files
+$identity"
         awk -v begin="$BEGIN_TAG" -v end="$END_TAG" '
+            FNR==1 {path=FILENAME; gsub(/[[:cntrl:]]/,"?",path)}
             $0==begin {skip=1;next} $0==end {skip=0;next}
             !skip && /^[ \t]*-?(net[.\/]|fs[.\/])/ && /=/ {
-                sub(/^[ \t]*-?/,""); sub(/[ \t=].*/,""); gsub("/","."); print
+                sub(/^[ \t]*-?/,""); sub(/[ \t=].*/,""); gsub("/",".")
+                printf "%s\t%s:%d\n", $0, path, FNR
             }' "$f" || return 1
     done
 }
 
-admin_owns() {
-    printf '%s\n' "$ADMIN_KEYS" | grep -Fqx "$1"
+admin_sources() {
+    printf '%s\n' "$ADMIN_KEYS" | awk -F '\t' -v key="$1" '
+        $1==key {printf "%s%s", sep, $2; sep=", "}'
 }
 
-previously_set() {
-    if [ -f "$CONFIG_FILE" ]; then grep -Fqx "$1 = $2" "$CONFIG_FILE"
-    else printf '%s\n' "${existing_block:-}" | grep -Fqx "$1 = $2"
-    fi
+managed_value() {
+    printf '%s\n' "$MANAGED_INPUT" | awk -v key="$1" '
+        $1==key && $2=="=" {for (i=3;i<=NF;i++) printf "%s%s", (i>3?" ":""), $i}'
 }
 
 # A dry run only reports loaded algorithms. Never test eligibility with sysctl -w.
@@ -600,8 +642,11 @@ propose() {
     pk=$1
     goal=$2
     mode=$3
-    if admin_owns "$pk"; then
-        info "保留管理员配置 $pk"
+    tunable "$pk" || return 1
+    persist=""
+    sources=$(admin_sources "$pk") || return 1
+    if [ -n "$sources" ]; then
+        info "保留管理员配置 $pk，来源 $sources"
         return 0
     fi
     if ! old=$(read_key "$pk"); then
@@ -621,8 +666,16 @@ propose() {
             # awk also handles file-max values exceeding a 32-bit shell integer.
             if awk -v a="$field" -v b="$goal" 'BEGIN{exit !(a+0>b+0)}'; then
                 info "保留更高现值 $pk = $old"
-                # Retain an already managed higher ceiling across reboot.
-                previously_set "$pk" "$old" || return 0
+                # Keep runtime and boot policy separate. Do not import a temporary
+                # high value into the config or drop the last persistent setting.
+                persist=$(managed_value "$pk") || return 1
+                [ -n "$persist" ] || return 0
+                if [ "$persist" != "$old" ]; then
+                    # A 2.1 migration never takes ownership of a different,
+                    # higher host limit. Report retired 2.1 keys below.
+                    case "$MANAGED_INPUT" in '# VPS Network Optimizer 2.1'*) return 0 ;; esac
+                    warn "$pk 运行值与原持久化值不同。保留原持久化值 $persist，运行值不变。"
+                fi
                 goal=$field
             fi
             if [ "$mode" = vector ]; then goal="$prefix $goal"; fi ;;
@@ -640,17 +693,16 @@ propose() {
         qdisc)
             case "$old" in
                 fq) : ;;
-                fq_codel)
-                    if previously_set "$pk" "$old"; then goal=$old
-                    else info "保留原默认队列 $old"; return 0
-                    fi ;;
-                pfifo_fast)
-                    if [ "$DRY_RUN" = 1 ]; then
-                        info "当前默认队列 $old。正式执行时检查 fq 支持。"
-                        return 0
-                    fi
-                    if [ ! -d /sys/module/sch_fq ] && ! modprobe sch_fq >/dev/null 2>&1; then
-                        if [ -d /sys/module/sch_fq_codel ] || modprobe sch_fq_codel >/dev/null 2>&1; then
+                fq_codel|pfifo_fast)
+                    if [ "$old" = fq_codel ] && [ "$PREFER_FQ" = 0 ]; then
+                        goal=$old
+                    elif [ "$DRY_RUN" = 1 ]; then
+                        info "默认队列 $old，正式执行时确认 fq 支持，不自动替换已有网卡队列。"
+                    elif [ ! -d /sys/module/sch_fq ] && ! modprobe sch_fq >/dev/null 2>&1; then
+                        if [ "$old" = fq_codel ]; then
+                            warn "未确认可用的 fq 模块，保留 $old。"
+                            goal=$old
+                        elif [ -d /sys/module/sch_fq_codel ] || modprobe sch_fq_codel >/dev/null 2>&1; then
                             goal=fq_codel
                         else
                             warn "未确认可用的 fq 模块，保留 $old。"
@@ -658,9 +710,15 @@ propose() {
                         fi
                     fi ;;
                 *) info "保留原默认队列 $old"; return 0 ;;
-            esac ;;
+            esac
+            if [ "$old" = fq_codel ] && [ "$goal" = "$old" ]; then
+                info "保留原默认队列 $old"
+                [ "$(managed_value "$pk")" = "$old" ] || return 0
+            fi ;;
     esac
     PLAN="${PLAN}${pk}|${old}|${goal}
+"
+    PERSIST="${PERSIST}${pk} = ${persist:-$goal}
 "
     if [ "$old" = "$goal" ]; then info "已符合 $pk = $goal"
     else info "$pk  $old -> $goal"
@@ -670,6 +728,7 @@ propose() {
 
 build_plan() {
     PLAN=""
+    PERSIST=""
     ADMIN_KEYS=$(admin_settings) || { error "无法检查现有 sysctl 配置。"; return 1; }
     propose net.ipv4.tcp_congestion_control bbr bbr || return 1
     propose net.core.default_qdisc fq qdisc || return 1
@@ -683,6 +742,16 @@ build_plan() {
     propose net.ipv4.tcp_wmem "$BUFFER_BYTES" vector || return 1
     if [ "$NO_LIMITS" = 0 ]; then propose fs.file-max "$FILE_MAX" floor || return 1; fi
     [ -n "$PLAN" ] || { error "没有可校验的受管参数，未应用。"; return 1; }
+    # Make removals visible even in a dry run (legacy migration, administrator
+    # taking over a setting, --no-limits, or a missing kernel feature).
+    printf '%s\n' "$MANAGED_INPUT" | awk -v keep="$PERSIST" '
+        BEGIN {
+            n=split(keep, lines, "\n")
+            for (i=1;i<=n;i++) {split(lines[i], parts, " "); keys[parts[1]]=1}
+        }
+        $2=="=" && !($1 in keys) {
+            print "[WARN] 新配置将移除受管项 " $1 "，本次不改该项运行值。"
+        }' >&2
 }
 
 
@@ -733,10 +802,22 @@ active_ids() {
     done
 }
 
+# A failed glob looks exactly like an empty directory to the shell. Check
+# access before enumeration so a restricted reader cannot silently pass.
+snapshot_access() {
+    for sd in "$STATE_DIR" "$BACKUP_DIR" "$BACKUP_DIR"/v22-*; do
+        if [ -L "$sd" ]; then warn "拒绝通过软链接读取快照目录 $sd"; return 1; fi
+        [ -e "$sd" ] || continue
+        if [ ! -d "$sd" ] || [ ! -r "$sd" ] || [ ! -x "$sd" ]; then
+            warn "无法读取快照目录 $sd，请以 root 核对。"
+            return 1
+        fi
+    done
+    return 0
+}
+
 list_backups() {
-    if [ -d "$STATE_DIR" ] && [ ! -x "$STATE_DIR" ]; then
-        error "查看快照需要 root 权限。"; return 1
-    fi
+    snapshot_access || return 1
     ids=$(snapshots)
     [ -n "$ids" ] || info "没有新版快照。"
     for id in $ids; do
@@ -916,6 +997,10 @@ check_inputs() {
             error "两处旧配置不一致，停止自动迁移。"; return 1
         fi
     fi
+    MANAGED_INPUT=$existing_block
+    if [ -f "$CONFIG_FILE" ]; then
+        MANAGED_INPUT=$(cat "$CONFIG_FILE") || return 1
+    fi
     if [ "$BLOCK_COUNT" = 1 ] || [ "$USE_MAIN" = 1 ]; then
         [ ! -L "$MAIN_FILE" ] || { error "拒绝替换主配置符号链接。"; return 1; }
         if [ -s "$MAIN_FILE" ] && [ -n "$(tail -c 1 "$MAIN_FILE")" ]; then
@@ -927,8 +1012,17 @@ check_inputs() {
 
 check_managed_files() {
     # Verify previous after-images, never adopt hand edits as a generated config.
+    snapshot_partial=0
     seen_dropin=0
     seen_main=0
+    if ! snapshot_access; then
+        if [ "$ACTION" = verify ] || [ "$DRY_RUN" = 1 ]; then
+            snapshot_partial=1
+            warn "已跳过快照一致性校验，无法确认受管文件是否被外部修改。"
+            return 0
+        fi
+        return 1
+    fi
     for id in $(active_ids); do
         record="$BACKUP_DIR/$id"
         if [ "$seen_dropin" = 0 ] && [ -f "$record/dropin.changed" ]; then
@@ -952,13 +1046,7 @@ stage_configs() {
     target="$STAGE/generated"
     printf '# VPS Network Optimizer %s\n# Profile: %s\n# Buffer: %s MiB\n' \
         "$SCRIPT_VERSION" "$EFFECTIVE_PROFILE" "$BUFFER_MIB" > "$target" || return 1
-    while IFS='|' read -r key _ want; do
-        [ -n "$key" ] || continue
-        tunable "$key" || return 1
-        printf '%s = %s\n' "$key" "$want" >> "$target" || return 1
-    done <<PLAN_END
-$PLAN
-PLAN_END
+    printf '%s' "$PERSIST" >> "$target" || return 1
     managed_format < "$target" || return 1
     if [ "$USE_MAIN" = 1 ] || [ "$BLOCK_COUNT" = 1 ]; then
         block_filter outside > "$STAGE/merged" || return 1
@@ -1024,48 +1112,113 @@ PLAN_END
     [ "$checked" -gt 0 ]
 }
 
-restore_record() {
+# Previewing a chain must compare older records with the state left by undoing
+# each newer record. Keep that projection in memory, including file images.
+project_value() {
+    projected="$1|$2
+${projected}"
+}
+
+projected_value() {
+    [ "$ACTION" = restore-preview ] || return 1
+    printf '%s\n' "$projected" | awk -F '|' -v key="$1" '
+        $1==key {print $2; found=1; exit}
+        END {if (!found) exit 1}'
+}
+
+check_restore_record() {
     snap=$1
     [ ! -L "$snap" ] && [ -f "$snap/ready" ] && [ -f "$snap/runtime" ] &&
         [ "$(cat "$snap/format" 2>/dev/null)" = v22 ] || { error "快照不完整 $snap"; return 1; }
-    # Preflight the entire record. Recheck before every write to protect later edits.
-    for phase in check write; do
-        for role in main dropin; do
-            [ -f "$snap/$role.changed" ] || continue
-            role_path "$role" || return 1
-            for image in "$snap/$role.before" "$snap/$role.after"; do
-                if [ -L "$image" ] || { [ ! -f "$image" ] && [ ! -f "$image.absent" ]; }; then
-                    error "快照文件不完整 $image"; return 1
-                fi
-            done
-            if ! matches "$snap/$role.before" && ! matches "$snap/$role.after"; then
-                error "回滚冲突，保留已修改的 $dest"
-                return 1
-            fi
-            if [ "$phase" = write ]; then
-                install_image "$snap/$role.after" "$snap/$role.before" || return 1
+    phase=check
+    conflicts=0
+    for role in main dropin; do
+        [ -f "$snap/$role.changed" ] || continue
+        role_path "$role" || return 1
+        real_path=$dest
+        for image in "$snap/$role.before" "$snap/$role.after"; do
+            if [ -L "$image" ] || [ -L "$image.absent" ] ||
+                { [ ! -f "$image" ] && [ ! -f "$image.absent" ]; } ||
+                { [ -f "$image" ] && [ -f "$image.absent" ]; }; then
+                error "快照文件不完整 $image"; return 1
             fi
         done
-        while IFS='|' read -r k before after; do
-            tunable "$k" && [ -n "$before" ] && [ -n "$after" ] || return 1
-            now=$(read_key "$k") || { error "无法读取 $k"; return 1; }
-            [ "$now" != "$before" ] || continue
-            if [ "$now" != "$after" ]; then
-                error "回滚冲突，保留外部修改的 $k"; return 1
-            fi
-            if [ "$phase" = write ]; then
-                sysctl -w "$k=$before" >/dev/null && [ "$(read_key "$k")" = "$before" ] || return 1
-            fi
-        done < "$snap/runtime"
-        if [ -f "$snap/added-service" ]; then
-            svc=$(cat "$snap/added-service") || return 1
-            state=$(service_state "$svc") || return 1
-            if [ "$phase" = write ] && [ "$state" = enabled ]; then
-                rc-update del "$svc" boot && [ "$(service_state "$svc")" = disabled ] || return 1
-            fi
+        if [ "$ACTION" = restore-preview ]; then
+            dest=$(projected_value "file:$role") || dest=$real_path
         fi
-        restore_interface_fq || return 1
+        if matches "$snap/$role.before"; then
+            change="已是原状态"
+        elif matches "$snap/$role.after"; then
+            if [ -f "$snap/$role.before.absent" ]; then change="将删除本次新增文件"
+            else change="将恢复原文件及其权限"
+            fi
+        else
+            error "回滚冲突 $real_path 的内容、权限或归属与快照前后均不一致。"
+            conflicts=1
+            continue
+        fi
+        if [ "$ACTION" = restore-preview ]; then
+            info "文件 $real_path：$change"
+            project_value "file:$role" "$snap/$role.before"
+        fi
     done
+    while IFS='|' read -r k before after; do
+        tunable "$k" && [ -n "$before" ] && [ -n "$after" ] || {
+            error "快照包含无效参数记录 $snap/runtime"; return 1
+        }
+        now=$(projected_value "$k" || read_key "$k") || {
+            error "无法读取 $k，目标 [$before]。"; conflicts=1; continue
+        }
+        if [ "$now" != "$before" ] && [ "$now" != "$after" ]; then
+            error "回滚冲突 $k 当前 [$now]，快照 [$after]，目标 [$before]。"
+            conflicts=1
+        elif [ "$ACTION" = restore-preview ]; then
+            if [ "$now" = "$before" ]; then info "$k 已是目标值 [$before]"
+            else info "$k  $now -> $before"
+            fi
+            project_value "$k" "$before"
+        fi
+    done < "$snap/runtime" || return 1
+    if [ -f "$snap/added-service" ]; then
+        svc=$(cat "$snap/added-service") || return 1
+        state=$(projected_value "service:$svc" || service_state "$svc") || {
+            error "无法核对 OpenRC 服务 $svc"; return 1
+        }
+        if [ "$ACTION" = restore-preview ] && [ "$state" = enabled ]; then
+            info "OpenRC：将撤销本次新增的 $svc 开机启动项"
+            project_value "service:$svc" disabled
+        fi
+    fi
+    restore_interface_fq || { error "网卡快照检查未通过。"; conflicts=1; }
+    [ "$conflicts" = 0 ]
+}
+
+restore_record() {
+    # Preflight the entire record. Recheck before each write to protect later edits.
+    check_restore_record "$1" || return 1
+    phase=write
+    for role in main dropin; do
+        [ -f "$snap/$role.changed" ] || continue
+        role_path "$role" || return 1
+        install_image "$snap/$role.after" "$snap/$role.before" || return 1
+    done
+    while IFS='|' read -r k before after; do
+        tunable "$k" && [ -n "$before" ] && [ -n "$after" ] || return 1
+        now=$(read_key "$k") || { error "无法读取 $k"; return 1; }
+        [ "$now" != "$before" ] || continue
+        if [ "$now" != "$after" ]; then
+            error "回滚冲突 $k 当前 [$now]，快照 [$after]，目标 [$before]。"; return 1
+        fi
+        sysctl -w "$k=$before" >/dev/null && [ "$(read_key "$k")" = "$before" ] || return 1
+    done < "$snap/runtime" || return 1
+    if [ -f "$snap/added-service" ]; then
+        svc=$(cat "$snap/added-service") || return 1
+        state=$(service_state "$svc") || return 1
+        if [ "$state" = enabled ]; then
+            rc-update del "$svc" boot && [ "$(service_state "$svc")" = disabled ] || return 1
+        fi
+    fi
+    restore_interface_fq || return 1
     while IFS='|' read -r k before after; do
         [ "$(read_key "$k")" = "$before" ] || { error "恢复后校验失败 $k"; return 1; }
     done < "$snap/runtime"
@@ -1096,17 +1249,30 @@ finish() {
 }
 
 restore_selected() {
-    acquire_lock || return 1
+    snapshot_access || return 1
+    if [ "$ACTION" = restore-preview ]; then
+        projected=""
+        info "只读回滚预览，正式回滚时将重新检查。"
+        if [ -d "$LOCK_DIR" ]; then warn "检测到任务锁，预览可能受到并发修改影响。"; fi
+    else
+        acquire_lock || return 1
+    fi
     available=$(active_ids)
     [ -n "$available" ] || { error "没有可自动恢复的新版快照。请用 --list-backups 核对。"; return 1; }
     if [ -n "$RESTORE_ID" ] && ! printf '%s\n' "$available" | grep -Fxq "$RESTORE_ID"; then
         error "未找到可用快照 $RESTORE_ID"; return 1
     fi
     for wanted in $available; do
-        restore_record "$BACKUP_DIR/$wanted" || { error "恢复停止在 $wanted，保留快照。"; return 1; }
-        info "已恢复至 $wanted 调优前。"
+        if [ "$ACTION" = restore-preview ]; then
+            info "预览快照 $wanted"
+            check_restore_record "$BACKUP_DIR/$wanted" || { error "预览停止在 $wanted，未执行回滚。"; return 1; }
+        else
+            restore_record "$BACKUP_DIR/$wanted" || { error "恢复停止在 $wanted，保留快照。"; return 1; }
+            info "已恢复至 $wanted 调优前。"
+        fi
         [ -n "$RESTORE_ID" ] && [ "$RESTORE_ID" != "$wanted" ] || break
     done
+    if [ "$ACTION" = restore-preview ]; then info "预览结束，未发现冲突，未写入系统。"; fi
     return 0
 }
 
@@ -1115,6 +1281,10 @@ show_system() {
     info "VPS Network Optimizer $SCRIPT_VERSION"
     printf '系统  %s   内核 %s   %s   %s\n' "$OS_NAME" "$(uname -r)" "$INIT_SYSTEM" "$VIRT"
     printf '系统可见  %s MiB / %s CPU    选档依据  %s MiB / %s CPU\n' "$HOST_MB" "$HOST_CPUS" "$MEM_MB" "$CPU_COUNT"
+    if [ "$ACTION" != apply ]; then
+        printf '按当前资源估算的配置档位  %s （已保存的参数另列）\n' "$EFFECTIVE_PROFILE"
+        return 0
+    fi
     printf '配置档位  %s    缓冲区目标  %s MiB（%s）\n' "$EFFECTIVE_PROFILE" "$BUFFER_MIB" "$BUFFER_SOURCE"
     if [ -n "$REQUIRED_BUFFER_MIB" ]; then printf '两倍带宽时延积  %s MiB（最低按 4 计算）\n' "$REQUIRED_BUFFER_MIB"; fi
     if [ "$MEM_MB" = 0 ]; then warn "无法读取内存信息，禁止正式调优。"; fi
@@ -1122,14 +1292,14 @@ show_system() {
 
 show_qdiscs() {
     if ! command -v tc >/dev/null 2>&1; then warn "缺少 tc，无法核对实际队列。"; return 0; fi
+    printf '\n活动网卡根队列及子队列（单独列示，不计入 sysctl 校验）\n'
     found=0
     for iface_path in /sys/class/net/*; do
         [ -e "$iface_path" ] || continue
         iface=${iface_path##*/}
-        qline=$(qdisc_root_line "$iface")
-        [ -n "$qline" ] || continue
-        printf '  %s  %s\n' "$iface" "$qline"
-        found=1
+        if show_interface_queues "$iface"; then found=1
+        else warn "无法读取 $iface 的实际根队列。"
+        fi
     done
     [ "$found" = 1 ] || warn "未读到活动网卡队列。"
 }
@@ -1171,14 +1341,17 @@ boot_report() {
 }
 
 show_status() {
+    ADMIN_KEYS=$(admin_settings) || { ADMIN_KEYS=""; warn "未能完整读取管理员配置来源。"; }
     printf '\n当前内核参数\n'
     for k in net.ipv4.tcp_available_congestion_control net.ipv4.tcp_congestion_control net.core.default_qdisc \
+        net.ipv4.tcp_mtu_probing \
         net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.somaxconn \
         net.core.netdev_max_backlog net.ipv4.tcp_max_syn_backlog fs.file-max; do
         current=$(read_key "$k") || current=不可读
         printf '  %s = %s\n' "$k" "$current"
+        sources=$(admin_sources "$k")
+        if [ -n "$sources" ]; then printf '    管理员配置来源 %s\n' "$sources"; fi
     done
-    printf '\n活动网卡根队列\n'
     show_qdiscs
     if command -v ss >/dev/null 2>&1; then
         printf '\n活动 TCP 拥塞算法样本\n'
@@ -1187,6 +1360,7 @@ show_status() {
     else warn "缺少 ss，无法核实活动 TCP 连接的算法。"
     fi
     boot_report
+    snapshot_access || return 0
     latest_id=$(active_ids | sed -n '1p')
     if [ -n "$latest_id" ]; then info "最近可恢复快照 $latest_id"; fi
     return 0
@@ -1223,11 +1397,7 @@ diagnose() {
 
 verify_current() {
     check_inputs && check_managed_files || return 1
-    if [ -f "$CONFIG_FILE" ]; then
-        contents=$(cat "$CONFIG_FILE") || return 1
-    elif [ "$BLOCK_COUNT" = 1 ]; then
-        contents=$existing_block
-    else
+    if [ -z "$MANAGED_INPUT" ]; then
         error "未找到可验证的配置。"
         return 1
     fi
@@ -1245,7 +1415,7 @@ verify_current() {
         fi
         checked=$((checked + 1))
     done <<VERIFY_END
-$contents
+$MANAGED_INPUT
 VERIFY_END
     show_qdiscs
     boot_report
@@ -1253,7 +1423,14 @@ VERIFY_END
         error "校验失败，检查 $checked 项，异常 $failures 项。"
         return 1
     fi
-    info "验证通过，$checked 项运行值符合当前配置。"
+    if [ "$snapshot_partial" = 1 ]; then
+        warn "仅完成部分校验：$checked 项运行值符合配置，快照未核对。"
+        return 4
+    fi
+    if [ "$seen_dropin" = 0 ] && [ "$seen_main" = 0 ]; then
+        info "没有可对照的受管文件快照。"
+    fi
+    info "参数验证通过，$checked 项运行值符合当前配置。"
 }
 
 run_apply() {
@@ -1291,7 +1468,7 @@ run_apply() {
         prune_backups
     fi
     check_alpine_module_persistence
-    info "检查 sh $0 --verify    诊断 sh $0 --diagnose    回滚 sh $0 --restore"
+    info "检查 sh $0 --verify    诊断 sh $0 --diagnose    回滚预览 sh $0 --restore-preview"
 }
 
 main() {
@@ -1300,6 +1477,7 @@ main() {
         version) printf '%s\n' "$SCRIPT_VERSION"; return 0 ;;
         help) usage; return 0 ;;
         list-backups) list_backups; return ;;
+        restore-preview) restore_selected; return ;;
     esac
     [ "$(uname -s)" = Linux ] || { error "仅支持 Linux。"; return 1; }
     detect_os
